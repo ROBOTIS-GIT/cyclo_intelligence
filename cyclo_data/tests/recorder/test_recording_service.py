@@ -83,6 +83,7 @@ class _EditDataset:
     class Request:
         MERGE = 0
         DELETE = 1
+        DELETE_REVIEWED = 2
 
 
 _stub_module(
@@ -977,6 +978,32 @@ def _episode_edit_services(tmp_path, monkeypatch, *, segments=1):
         delete_compact=True,
     )
     return edit, recording, dm, request, published
+
+
+def test_review_delete_after_renumber_preserves_replacement(tmp_path, monkeypatch):
+    from cyclo_data.reader.metadata_manager import episode_revision
+
+    edit, _, _, request, _ = _episode_edit_services(tmp_path, monkeypatch)
+    path = Path(request.delete_task_dir) / '1'
+    successor = path.with_name('2').stat().st_ino
+    request.mode = _EditDataset.Request.DELETE_REVIEWED
+    request.delete_episode_num = [1]
+    request.expected_episode_revision = episode_revision(path)
+    assert edit._callback(request, SimpleNamespace()).success
+    assert path.stat().st_ino == successor
+    stale = edit._callback(request, SimpleNamespace())
+    assert not stale.success and 'Reload the task' in stale.message
+    assert path.stat().st_ino == successor
+
+
+@pytest.mark.parametrize('indices,revision', [([0], ''), ([0, 1], 'token'), ([], 'token')])
+def test_review_delete_rejects_missing_or_ambiguous_selection(tmp_path, monkeypatch, indices, revision):
+    edit, _, _, request, _ = _episode_edit_services(tmp_path, monkeypatch)
+    request.mode = _EditDataset.Request.DELETE_REVIEWED
+    request.delete_episode_num = indices
+    request.expected_episode_revision = revision
+    assert not edit._callback(request, SimpleNamespace()).success
+    assert all((Path(request.delete_task_dir) / str(i)).is_dir() for i in range(6))
 
 
 @pytest.mark.parametrize("segments", [0, 1, 2])

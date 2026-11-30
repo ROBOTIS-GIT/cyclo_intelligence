@@ -81,6 +81,7 @@ function ReplayPage({ isActive }) {
     videoFps,
     videoSegments,
     bagPath,
+    episodeRevision,
     jointTimestamps,
     jointNames,
     jointPositions,
@@ -126,7 +127,8 @@ function ReplayPage({ isActive }) {
   const [currentBagIndex, setCurrentBagIndex] = useState(-1);
   const [selectedTaskPath, setSelectedTaskPath] = useState('');
   // Compaction can replace the bytes behind an otherwise identical media URL.
-  const [mediaRevision, setMediaRevision] = useState(Date.now);
+  const [cacheEpoch, setCacheEpoch] = useState(Date.now);
+  const mediaRevision = `${cacheEpoch}-${episodeRevision}`;
   const [isDeleting, setIsDeleting] = useState(false);
   const deletingRef = useRef(false);
   const reviewRequest = useRef(0);
@@ -405,9 +407,10 @@ function ReplayPage({ isActive }) {
   const downloadVideos = useCallback(async () => {
     if (!videoFiles.length || !bagPath) return;
 
-    const cachedUrls = videoCacheRef.current.get(bagPath);
-    if (cachedUrls && cachedUrls.length === videoFiles.length) {
-      setVideoBlobUrls(cachedUrls);
+    const request = reviewRequest.current;
+    const cached = videoCacheRef.current.get(bagPath);
+    if (cached?.revision === mediaRevision && cached.urls.length === videoFiles.length) {
+      setVideoBlobUrls(cached.urls);
       dispatch(setIsVideoLoaded(true));
       dispatch(setVideoLoadProgress(100));
       toast.success('Videos loaded from cache');
@@ -457,20 +460,27 @@ function ReplayPage({ isActive }) {
         setDownloadProgress(Math.round((i + 1) * progressPerVideo));
       }
 
-      videoCacheRef.current.set(bagPath, newBlobUrls);
+      if (request !== reviewRequest.current) {
+        newBlobUrls.forEach(url => URL.revokeObjectURL(url));
+        return;
+      }
+      cached?.urls.forEach(url => URL.revokeObjectURL(url));
+      videoCacheRef.current.set(bagPath, { revision: mediaRevision, urls: newBlobUrls });
 
       setVideoBlobUrls(newBlobUrls);
       dispatch(setIsVideoLoaded(true));
       dispatch(setVideoLoadProgress(100));
       toast.success('Videos downloaded successfully');
     } catch (error) {
+      newBlobUrls.forEach(url => URL.revokeObjectURL(url));
+      if (request !== reviewRequest.current) return;
       console.error('Video download failed:', error);
       toast.error(`Failed to download videos: ${error.message}`);
       dispatch(setError(error.message));
     } finally {
       setIsDownloading(false);
     }
-  }, [videoFiles, bagPath, getVideoUrl, dispatch]);
+  }, [videoFiles, bagPath, mediaRevision, getVideoUrl, dispatch]);
 
   // Start downloading videos when replay data is loaded.
   // Skip if transcoding isn't done yet — those MP4 files would still be
@@ -509,7 +519,7 @@ function ReplayPage({ isActive }) {
   useEffect(() => {
     const cache = videoCacheRef.current;
     return () => {
-      cache.forEach((urls) => {
+      cache.forEach(({ urls }) => {
         urls.forEach((url) => {
           if (url) URL.revokeObjectURL(url);
         });
@@ -667,14 +677,14 @@ function ReplayPage({ isActive }) {
 
   const currentBag = rosbagList[currentBagIndex];
   const deleteTarget = useMemo(() => {
-    if (!currentBag || !isLoaded || bagPath !== currentBag.path || selectedBagPath !== bagPath
+    if (!episodeRevision || !currentBag || !isLoaded || bagPath !== currentBag.path || selectedBagPath !== bagPath
       || bagPath !== `${selectedTaskPath.replace(/\/+$/, '')}/${currentBag.name}`
       || !/^(0|[1-9]\d*)$/.test(currentBag.name)) return null;
     // EditDataset addresses episodes by uint16, not by their directory path.
     const index = Number(currentBag.name);
     if (index > 65535 || rosbagList.some(bag => bag !== currentBag && Number(bag.name) === index)) return null;
     return index;
-  }, [bagPath, currentBag, isLoaded, rosbagList, selectedBagPath, selectedTaskPath]);
+  }, [episodeRevision, bagPath, currentBag, isLoaded, rosbagList, selectedBagPath, selectedTaskPath]);
 
   const deleteCurrentEpisode = async () => {
     if (deleteTarget === null || isLoading || isDownloading || deletingRef.current) return;
@@ -684,19 +694,20 @@ function ReplayPage({ isActive }) {
     setIsDeleting(true);
     dispatch(setIsPlaying(false));
     try {
-      const result = await sendEditDatasetCommand('delete', {
+      const result = await sendEditDatasetCommand('delete_reviewed', {
         deleteTaskDir: selectedTaskPath, deleteEpisodeNums: [deleteTarget], deleteCompact: true,
+        expectedEpisodeRevision: episodeRevision,
       });
       if (!result?.success) throw new Error(result?.message || 'Delete failed');
       toast.success(`Deleted episode ${deleteTarget}`);
       if (request !== reviewRequest.current) return;
       const taskPrefix = selectedTaskPath.replace(/\/+$/, '') + '/';
-      for (const [path, urls] of videoCacheRef.current) {
+      for (const [path, { urls }] of videoCacheRef.current) {
         if (!path.startsWith(taskPrefix)) continue;
         urls.forEach(url => URL.revokeObjectURL(url));
         videoCacheRef.current.delete(path);
       }
-      setMediaRevision(revision => revision + 1);
+      setCacheEpoch(revision => revision + 1);
       await handleSelectTaskFolder(selectedTaskPath, currentBagIndex);
     } catch (err) {
       toast.error(err.message);

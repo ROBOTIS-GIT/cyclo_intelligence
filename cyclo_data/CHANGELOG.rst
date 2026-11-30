@@ -7,6 +7,7 @@ Changelog for package cyclo_data
 * Track recording command receipts separately from archive completion and guard against discarding the wrong episode.
 * Capture camera calibration separately from the recording stop path to avoid waiting for CameraInfo on save or discard.
 * Accept an optional conversion output folder stem while preserving the existing default and version suffixes.
+* Reject deletion if another client replaced or renumbered the reviewed episode.
 * Contributors: Taehyeong Kim
 
 1.5.1 (2026-11-16)

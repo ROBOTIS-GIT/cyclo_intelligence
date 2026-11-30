@@ -100,6 +100,21 @@ jest.mock('./utils/rosConnectionManager', () => ({
 }));
 
 test('renders the Cyclo Intelligence shell navigation for regular pages', () => {
+  const originalLocation = Object.getOwnPropertyDescriptor(window, 'location');
+  Object.defineProperty(window, 'location', { configurable: true, value: new URL('http://robot.local:7080') });
+  try {
+    render(<Provider store={store}><ThemeProvider><App /></ThemeProvider></Provider>);
+    expect(screen.getByRole('link', { name: 'Apps' }))
+      .toHaveAttribute('href', 'http://robot.local:3000/app');
+    expect(screen.getByRole('link', { name: 'Cyclo Manager' }))
+      .toHaveAttribute('href', 'http://robot.local:3000/dashboard');
+    expect(screen.getByRole('button', { name: 'Cyclo Intelligence' })).toHaveTextContent(/^I$/);
+  } finally {
+    Object.defineProperty(window, 'location', originalLocation);
+  }
+});
+
+test('shows the supported workflow entries', () => {
   render(
     <Provider store={store}>
       <ThemeProvider>
@@ -108,8 +123,6 @@ test('renders the Cyclo Intelligence shell navigation for regular pages', () => 
     </Provider>
   );
 
-  expect(screen.getByRole('button', { name: 'Cyclo Intelligence' }))
-    .toBeInTheDocument();
   expect(screen.getByLabelText('Cyclo Intelligence navigation'))
     .toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Operate' }))

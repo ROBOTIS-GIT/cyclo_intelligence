@@ -37,7 +37,7 @@ async function openTask(names) {
 beforeEach(() => {
   jest.resetAllMocks();
   jest.spyOn(window, 'confirm').mockReturnValue(true);
-  load.mockImplementation(async path => ({ success: true, bag_path: path }));
+  load.mockImplementation(async path => ({ success: true, bag_path: path, episode_revision: 'test-' + path.split('/').pop() }));
   useRosServiceCaller.mockReturnValue({ getReplayData: load, getRosbagList: list, sendEditDatasetCommand: edit });
 });
 afterEach(() => jest.restoreAllMocks());
@@ -52,8 +52,8 @@ test('deletes the reviewed directory number, prevents repeat clicks, and opens i
   fireEvent.click(button);
   fireEvent.click(button);
   expect(edit).toHaveBeenCalledTimes(1);
-  expect(edit).toHaveBeenCalledWith('delete', {
-    deleteTaskDir: task, deleteEpisodeNums: [4], deleteCompact: true,
+  expect(edit).toHaveBeenCalledWith('delete_reviewed', {
+    deleteTaskDir: task, deleteEpisodeNums: [4], deleteCompact: true, expectedEpisodeRevision: 'test-4',
   });
   expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(task + '/4'));
   await act(async () => finish({ success: true }));
@@ -86,7 +86,7 @@ test('reloads previously viewed videos when surviving episodes reuse their paths
   global.fetch = jest.fn(async () => ({
     ok: true, headers: new Headers(), body: { getReader: () => ({ read: async () => ({ done: true }) }) },
   }));
-  load.mockImplementation(async path => ({ success: true, bag_path: path, video_files: ['cam.mp4'] }));
+  load.mockImplementation(async path => ({ success: true, bag_path: path, episode_revision: 'test', video_files: ['cam.mp4'] }));
   let view;
   try {
     view = await openTask(['0', '1', '2']);
@@ -117,4 +117,11 @@ test('reloads previously viewed videos when surviving episodes reuse their paths
 test.each([['65536'], ['custom'], ['1', '01']])('does not offer deletion for unmatched or ambiguous index %s', async (...names) => {
   await openTask(names);
   expect(screen.queryByRole('button', { name: /Delete Episode/ })).toBeNull();
+});
+
+test('allows review but not deletion without a revision', async () => {
+  load.mockImplementation(async path => ({ success: true, bag_path: path }));
+  await openTask(['0']);
+  expect(screen.queryByRole('button', { name: /Delete Episode/ })).toBeNull();
+  expect(edit).not.toHaveBeenCalled();
 });

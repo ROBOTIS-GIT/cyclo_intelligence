@@ -5,6 +5,7 @@ Changelog for package interfaces
 1.6.0 (2026-11-23)
 ------------------
 * Added request IDs, result lookup and archive state to RecordingCommand.
+* Added revision-checked single-episode deletion to EditDataset for Review Episodes.
 * Added an optional conversion output name to SendCommand and StartConversion. Rebuild clients and servers together.
 * Contributors: Taehyeong Kim
 

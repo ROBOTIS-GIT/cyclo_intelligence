@@ -31,7 +31,7 @@ from trajectory_msgs.msg import JointTrajectory
 
 # reader/ owns metadata + video metadata under Step 3's 7-way layout —
 # recorder/ pulls them in cross-module rather than local relative.
-from cyclo_data.reader.metadata_manager import MetadataManager
+from cyclo_data.reader.metadata_manager import episode_revision, MetadataManager
 from cyclo_data.reader.video_metadata_extractor import VideoMetadataExtractor
 
 # NOTE: rosbag_recorder.msg.ImageMetadata + the ``has_raw_images`` /
@@ -320,7 +320,9 @@ class ReplayDataHandler:
 
         # Validate bag path
         bag_path_obj = Path(bag_path)
-        if not bag_path_obj.exists():
+        try:
+            revision = episode_revision(bag_path_obj)
+        except FileNotFoundError:
             result["message"] = f"Bag path does not exist: {bag_path}"
             return result
 
@@ -833,6 +835,10 @@ class ReplayDataHandler:
                     image_metadata_by_topic,
                 )
 
+            if episode_revision(bag_path_obj) != revision:
+                result["message"] = "Episode changed during review. Reload the task."
+                return result
+            result["episode_revision"] = revision
             result["success"] = True
             result["message"] = "Replay data loaded successfully"
             self._log_info(

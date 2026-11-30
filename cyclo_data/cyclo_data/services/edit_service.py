@@ -29,6 +29,7 @@ from interfaces.srv import EditDataset
 _MODE_NAMES = {
     EditDataset.Request.MERGE: 'MERGE',
     EditDataset.Request.DELETE: 'DELETE',
+    EditDataset.Request.DELETE_REVIEWED: 'DELETE_REVIEWED',
 }
 
 
@@ -74,13 +75,16 @@ class EditService:
                     f'(mode={"move" if result.moved else "copy"})'
                 )
 
-            elif request.mode == EditDataset.Request.DELETE:
+            elif request.mode in (EditDataset.Request.DELETE, EditDataset.Request.DELETE_REVIEWED):
                 task_dir = Path(request.delete_task_dir)
                 with self._recording.edit_task(task_dir):
+                    guard = ({'expected_revision': request.expected_episode_revision}
+                             if request.mode == EditDataset.Request.DELETE_REVIEWED else {})
                     result = self._editor.delete_rosbag_episodes(
                         task_dir,
                         [int(i) for i in request.delete_episode_num],
                         compact=bool(request.delete_compact),
+                        **guard,
                     )
                 response.success = True
                 response.affected_count = int(result.deleted_count)

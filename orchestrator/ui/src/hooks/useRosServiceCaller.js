@@ -45,8 +45,6 @@ const LONG_RECORDING_COMMANDS = new Set([
   'discard_segment',
   'finish_episode',
   'discard_episode',
-  'stop_inference_record',
-  'cancel_inference_record',
 ]);
 
 export function getRecordCommandServiceTimeoutMs(command, options = {}) {
@@ -65,6 +63,7 @@ export function getRecordCommandServiceTimeoutMs(command, options = {}) {
 export function transformReplayDataResult(result = {}, bagPath = '') {
   return {
     success: result.success,
+    episode_revision: result.episode_revision || '',
     message: result.message,
     video_files: result.video_files || [],
     video_topics: result.video_topics || [],
@@ -307,15 +306,6 @@ export function useRosServiceCaller(taskContext) {
             break;
           case 'resume_inference':
             command_enum = TaskCommand.RESUME_INFERENCE;
-            break;
-          case 'start_inference_record':
-            command_enum = TaskCommand.START_INFERENCE_RECORD;
-            break;
-          case 'stop_inference_record':
-            command_enum = TaskCommand.STOP_INFERENCE_RECORD;
-            break;
-          case 'cancel_inference_record':
-            command_enum = TaskCommand.CANCEL_INFERENCE_RECORD;
             break;
           case 'refresh_topics':
             command_enum = TaskCommand.REFRESH_TOPICS;
@@ -865,6 +855,9 @@ export function useRosServiceCaller(taskContext) {
           case 'delete':
             command_enum = EditDatasetCommand.DELETE;
             break;
+          case 'delete_reviewed':
+            command_enum = EditDatasetCommand.DELETE_REVIEWED;
+            break;
           default:
             throw new Error(`Unknown command: ${command}`);
         }
@@ -891,6 +884,7 @@ export function useRosServiceCaller(taskContext) {
             merge_move_sources: Boolean(editDatasetInfo.mergeMoveSources),
             delete_task_dir: editDatasetInfo.deleteTaskDir || '',
             delete_episode_num: editDatasetInfo.deleteEpisodeNums || [],
+            expected_episode_revision: editDatasetInfo.expectedEpisodeRevision || '',
             delete_compact:
               editDatasetInfo.deleteCompact === undefined
                 ? true

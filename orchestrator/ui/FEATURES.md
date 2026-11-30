@@ -110,6 +110,7 @@ Dataset editing page.
 |---------|-------------|
 | DatasetMergeSection | Merge multiple datasets |
 | DatasetDeleteSection | Delete episodes |
+| Review Episodes | Delete only the reviewed episode and renumber survivors. Reload the task if another client changed the selection. |
 | DatasetHuggingfaceSection | HF upload/download/delete |
 
 ---
@@ -249,7 +250,7 @@ ROS2 service call hook.
 | `/send_command` | SendCommand | Recording/inference control |
 | `/training/send_command` | SendTrainingCommand | Training control |
 | `/browse_file` | BrowseFile | File browser |
-| `/dataset/edit` | EditDataset | Dataset editing |
+| `/data/edit` | EditDataset | Dataset editing |
 | `/control_hf_server` | ControlHfServer | HuggingFace control |
 
 ---

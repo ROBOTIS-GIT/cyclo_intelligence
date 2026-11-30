@@ -7,6 +7,7 @@ Changelog for package cyclo-ui
 * Combined Record and Inference in Operate with resizable camera and monitor panels, configurable camera layout, and local recording audio cues.
 * Removed Try Results and the separate inference recording controls.
 * Added deletion with episode renumbering in Review Episodes and editable dataset names in Convert Dataset.
+* Aligned the Apps, Manager and Intelligence shortcuts with Cyclo Manager when browsing from another device.
 * Contributors: Taehyeong Kim
 
 1.5.1 (2026-11-16)

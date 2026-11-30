@@ -81,6 +81,21 @@ describe('pose command connection lifetime', () => {
     expect(ros.listenerCount('close')).toBe(0);
   });
 
+  test('review sends an identity-checked delete instead of the bulk delete mode', async () => {
+    const hook = setup();
+    const request = hook.current.sendEditDatasetCommand('delete_reviewed', {
+      deleteTaskDir: '/task', deleteEpisodeNums: [1], expectedEpisodeRevision: 'reviewed-revision',
+    });
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const payload = ros.callOnConnection.mock.calls[0][0];
+    expect(payload.args).toMatchObject({
+      mode: 2, delete_task_dir: '/task', delete_episode_num: [1],
+      expected_episode_revision: 'reviewed-revision', delete_compact: true,
+    });
+    ros.emit(payload.id, { values: { success: true } });
+    await request;
+  });
+
   test.each(['set_task_info', 'prepare_session', 'start_record', 'start_segment'])(
     '%s disables the removed license option even with legacy settings', async (command) => {
       const hook = setup('record');
@@ -94,7 +109,7 @@ describe('pose command connection lifetime', () => {
     },
   );
 
-  test.each(['start_record', 'start_segment', 'stop_segment', 'cancel_segment', 'finish_episode', 'discard_episode', 'start_inference_record', 'stop_inference_record', 'cancel_inference_record'])(
+  test.each(['start_record', 'start_segment', 'stop_segment', 'cancel_segment', 'finish_episode', 'discard_episode'])(
     '%s always sends Record configuration from an inference controller', async (command) => {
       const hook = setup('inference');
       act(() => {
@@ -194,7 +209,6 @@ describe('getRecordCommandServiceTimeoutMs', () => {
   test('does not time out recording save commands', () => {
     expect(getRecordCommandServiceTimeoutMs('stop_segment')).toBe(0);
     expect(getRecordCommandServiceTimeoutMs('finish_episode')).toBe(0);
-    expect(getRecordCommandServiceTimeoutMs('stop_inference_record')).toBe(0);
   });
 
   test('keeps shorter defaults for non-save commands', () => {
@@ -215,6 +229,7 @@ describe('transformReplayDataResult', () => {
       {
         success: true,
         robot_type: 'ffw_sh5_rev1',
+        episode_revision: 'abc-123',
         urdf_path: '/workspace/robot_configs/urdf/ffw_sh5_follower.urdf',
         end_effector_links: ['tool0'],
       },
@@ -222,6 +237,7 @@ describe('transformReplayDataResult', () => {
     );
 
     expect(result.robot_type).toBe('ffw_sh5_rev1');
+    expect(result.episode_revision).toBe('abc-123');
     expect(result.urdf_path).toBe(
       '/workspace/robot_configs/urdf/ffw_sh5_follower.urdf'
     );

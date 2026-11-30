@@ -50,6 +50,7 @@ from typing import List, Optional
 import yaml
 
 from shared.io.file_io import FileIO
+from cyclo_data.reader.metadata_manager import episode_revision
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +440,8 @@ class DataEditor:
         task_dir: Path,
         indices: List[int],
         compact: bool = True,
+        *,
+        expected_revision: Optional[str] = None,
     ) -> RosbagDeleteResult:
         """Delete the episode directories at the given indices.
 
@@ -461,6 +464,13 @@ class DataEditor:
                 continue
 
         missing = [i for i in unique_indices if i not in existing_dirs]
+        if expected_revision is not None:
+            if len(indices) != 1 or not expected_revision:
+                raise ValueError('Reviewed deletion requires one episode and its revision')
+            target = existing_dirs.get(indices[0])
+            if (target is None or target.name != str(indices[0])
+                    or episode_revision(target) != expected_revision):
+                raise ValueError('Reviewed episode changed. Reload the task before deleting.')
         if missing:
             raise FileNotFoundError(
                 f'Episode indices not found in {task_dir}: {missing}'
