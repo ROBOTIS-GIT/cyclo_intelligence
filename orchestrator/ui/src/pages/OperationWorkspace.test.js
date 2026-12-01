@@ -95,12 +95,12 @@ test('camera recording indication follows confirmed recorder phase independently
 
 test('save pending across tabs retains the sequence and locks discard; Stop and Clear never mutate recording', async () => {
   let resolveSave;
-  const command = jest.fn((name) => name === 'stop_segment'
+  const command = jest.fn((name, opts) => name === 'finish' && opts.fullEpisodeIndex != null
     ? new Promise((resolve) => { resolveSave = resolve; })
     : Promise.resolve({ success: true }));
   const { store } = setup({ command });
   fireEvent.click(screen.getByRole('button', { name: 'Save recording' }));
-  expect(command.mock.calls.map(([name]) => name)).toEqual(['stop_segment']);
+  expect(command.mock.calls.map(([name]) => name)).toEqual(['finish']);
   fireEvent.click(screen.getByRole('tab', { name: 'Inference' }));
   expect(screen.queryByRole('button', { name: 'Save recording' })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('tab', { name: 'Record' }));
@@ -113,7 +113,7 @@ test('save pending across tabs retains the sequence and locks discard; Stop and 
   await waitFor(() => expect(command).toHaveBeenCalledWith('finish', {}));
   expect(store.getState().tasks.recordStatus.running).toBe(true);
   await act(async () => resolveSave({ success: true }));
-  expect(command.mock.calls.map(([name]) => name)).toEqual(['stop_segment', 'stop_inference', 'finish', 'finish_episode']);
+  expect(command.mock.calls.map(([name]) => name)).toEqual(['finish', 'stop_inference', 'finish']);
   fireEvent.click(screen.getByRole('tab', { name: 'Record' }));
   expect(screen.getByRole('button', { name: 'Save recording' })).toBeDisabled();
   act(() => store.dispatch(setRecordStatus({ running: false, recordPhase: RecordPhase.READY, currentEpisodeNumber: 8 })));

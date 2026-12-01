@@ -237,6 +237,9 @@ class RecordingService:
             job_id=request_id,
         )
         try:
+            errors = self._archive_errors_for_finish(data_manager)
+            if errors:
+                raise ValueError('; '.join(errors))
             archived_dir = data_manager.finish_full_episode()
             if archived_dir is not None:
                 archived_dir = Path(archived_dir)
@@ -943,6 +946,8 @@ class RecordingService:
         ACTION_VOICE_MAP would play "Recording finished" — confusing in
         an inference-only context.
         """
+        if command_name == 'FINISH' and not self._validate_finish_target(request, response, active=True):
+            return response
         if self._data_manager is None:
             response.success = command_name != 'STOP_SEGMENT'
             response.message = (
@@ -1008,10 +1013,12 @@ class RecordingService:
             self._start_finish_episode_thread(self._data_manager)
         self._rosbag.publish_action_event(event)
 
-        self._publish_umbrella_status(
-            DataOperationStatus.COMPLETED, command_name,
-            f'{command_name} saved — '
-            f'next_episode={self._data_manager._record_episode_count}')
+        if not (is_segmented_storage and finishes_full_episode):
+            # The archive worker owns the terminal status for a final save.
+            self._publish_umbrella_status(
+                DataOperationStatus.COMPLETED, command_name,
+                f'{command_name} saved — '
+                f'next_episode={self._data_manager._record_episode_count}')
 
         response.success = True
         response.message = {
@@ -1083,7 +1090,33 @@ class RecordingService:
             response.message)
         return response
 
+    def _validate_finish_target(self, request, response, *, active):
+        """A delayed UI Save must not stop another segment or archive another task."""
+        task = getattr(request, 'task_info', None)
+        targets = [tag.partition(':')[2] for tag in (getattr(task, 'tags', None) or [])
+                   if tag.partition(':')[0].strip() in ('recording_full_episode_index', 'full_episode_index')]
+        if not targets:
+            return True  # Untargeted legacy commands retain their original contract.
+        dm = self._data_manager
+        owner = getattr(dm, '_task_info', None)
+        if (len(targets) != 1 or not targets[0].isascii() or not targets[0].isdigit()
+                or dm is None or owner is None or owner.task_type != 'record'
+                or (owner.task_num, owner.task_name) != (task.task_num, task.task_name)
+                or dm.get_current_full_episode_index() != int(targets[0])):
+            response.success = False
+            response.message = 'Save target does not match the current recording episode'
+            return False
+        if active:
+            if not dm.is_recording() or dm.missing_subtasks_for_full_episode() != [request.segment_index]:
+                response.success = False
+                response.message = 'Final Save requires the last unsaved subtask to be recording'
+                return False
+            return self._validate_active_segment(request, response, 'FINISH')
+        return True
+
     def _do_finish_episode(self, request, response):
+        if not self._validate_finish_target(request, response, active=False):
+            return response
         if self._data_manager is None:
             response.success = False
             response.message = 'FINISH_EPISODE: no DataManager yet'

@@ -749,7 +749,9 @@ def test_refresh_reads_each_manifest_once_and_observes_new_segments(tmp_path, mo
         return original(path)
 
     monkeypatch.setattr(manager, "_read_episode_info", read)
-    for count, expected in [(2, (0, 1)), (3, (1, 0))]:
+    # Current-layout segments still need FINISH; legacy flat folders retain
+    # their original cursor semantics.
+    for count, expected in [(2, (0, 1)), (3, (1 if legacy else 0, 0))]:
         if count == 3:
             add(1)
         reads.clear()

@@ -503,7 +503,13 @@ class DataManager:
             if missing:
                 return full_idx, missing[0]
 
-        return max(groups) + 1, 0
+        latest = max(groups)
+        latest_dir = self._full_episode_dir(latest)
+        if (not (latest_dir / 'episode_info.json').exists()
+                and any(path.parent == latest_dir / 'segments' for path, _ in entries)):
+            # The final segment was saved, but its archive was not committed.
+            return latest, 0
+        return latest + 1, 0
 
     def _current_subtask_instruction(self) -> str:
         if not self._subtask_mode:
@@ -1135,12 +1141,8 @@ class DataManager:
             summary['video_warnings'] = video_warnings
         if inference_recording:
             summary['inference'] = ordered[0][1].get('inference', {})
-        try:
-            _atomic_write_json(out_dir / 'episode_info.json', summary)
-        except Exception as e:
-            print(f'[ROBOTIS] Failed to save full episode summary: {e}')
-            if inference_recording:
-                raise
+        # The summary commits the archive. Keep segment metadata on write failure.
+        _atomic_write_json(out_dir / 'episode_info.json', summary)
 
         segments_root = out_dir / 'segments'
         if segments_root.exists():
@@ -1671,7 +1673,7 @@ class DataManager:
         current_status.subtask_count = self._subtask_total if self._subtask_mode else 0
         current_status.current_subtask_instruction = self._current_subtask_instruction()
         current_status.subtask_instructions = list(self._subtask_instructions)
-        if self._subtask_mode:
+        if self._subtask_mode or (self._segmented_storage_mode and status == 'idle'):
             current_status.saved_subtask_indices = sorted(
                 self.saved_subtask_indices_for_full_episode(full_episode_index)
             )

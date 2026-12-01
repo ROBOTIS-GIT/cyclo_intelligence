@@ -157,6 +157,34 @@ def _save(stack, channel):
     return json.loads((episode / 'episode_info.json').read_text())
 
 
+@pytest.mark.parametrize('already_saved', [False, True])
+def test_targeted_ui_save_then_next_start(recording_stack, already_saved):
+    stack = recording_stack
+    task = _prepare(stack)
+    _start(stack, 'ui', task)
+    if already_saved:
+        # Old UI disconnected between STOP_SEGMENT and FINISH_EPISODE.
+        _ui(stack, SendCommand.Request.STOP_SEGMENT, task)
+        rejected = stack.node.user_interaction_callback(
+            SendCommand.Request(command=SendCommand.Request.START_SEGMENT, task_info=task),
+            SendCommand.Response())
+        assert not rejected.success and 'already has all subtasks' in rejected.message
+    target = deepcopy(task)
+    target.tags = ['recording_full_episode_index:0']
+    _ui(stack, SendCommand.Request.FINISH_EPISODE if already_saved else SendCommand.Request.FINISH, target)
+    thread = stack.service._finish_episode_thread
+    if thread:
+        thread.join(3)
+    dm = stack.service._data_manager
+    assert (Path(dm._save_rosbag_path) / '0' / '0_0.mcap').read_bytes() == b'fake bag payload'
+    assert dm.get_current_full_episode_index() == 1
+    _start(stack, 'ui', task)
+    rejected = stack.node.user_interaction_callback(
+        SendCommand.Request(command=SendCommand.Request.FINISH, task_info=target),
+        SendCommand.Response())
+    assert not rejected.success and stack.bag.active
+
+
 @pytest.mark.parametrize('command', [SendCommand.Request.STOP, SendCommand.Request.FINISH])
 def test_flat_start_freezes_metadata_until_async_archive_finishes(recording_stack, monkeypatch, command):
     stack = recording_stack

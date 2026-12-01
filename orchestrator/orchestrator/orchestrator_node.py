@@ -563,21 +563,23 @@ class OrchestratorNode(Node):
             else:
                 # A page change or inference Clear must not retarget Save/Discard.
                 target_tags = []
-                if command == req.DISCARD_EPISODE and task_info is not None:
+                if (command in (req.FINISH, req.FINISH_EPISODE, req.DISCARD_EPISODE)
+                        and task_info is not None):
                     target_tags = [tag for tag in task_info.tags
                                    if tag.partition(':')[0].strip() in
                                    {'recording_full_episode_index', 'full_episode_index'}]
-                    if ((target_tags or segment_index > 0) and owned_task is not None
+                    if ((target_tags or (command == req.DISCARD_EPISODE and segment_index > 0))
+                            and owned_task is not None
                             and self._task_info_record_signature(task_info)
                             != self._task_info_record_signature(owned_task)):
-                        raise ValueError('Discard target does not match the active recording task')
+                        raise ValueError('Recording target does not match the active recording task')
                 task_info = deepcopy(owned_task if owned_task is not None else task_info)
                 if target_tags and task_info is not None:
                     task_info.tags = [tag for tag in task_info.tags
                                       if tag.partition(':')[0].strip() not in
                                       {'recording_full_episode_index', 'full_episode_index'}] + target_tags
                 if getattr(self, '_recording_start_command', None) == req.START_SEGMENT:
-                    if command in (req.STOP, req.FINISH):
+                    if command in (req.STOP, req.FINISH) and not target_tags:
                         command = req.FINISH if self.on_recording else req.FINISH_EPISODE
                     elif command == req.CANCEL:
                         command = req.DISCARD_EPISODE
@@ -617,6 +619,10 @@ class OrchestratorNode(Node):
                 command in (req.STOP, req.FINISH) and task_info.task_type != 'inference'):
             self._set_session_active(on_recording=False)
             self._recording_task_info = deepcopy(task_info)
+            # Episode targets belong to one command, not to the retained task.
+            self._recording_task_info.tags = [
+                tag for tag in self._recording_task_info.tags
+                if tag.partition(':')[0].strip() not in {'recording_full_episode_index', 'full_episode_index'}]
             self._trigger_record_next_segment_index = self._record_trigger_total_segments()
             self._recording_finishing = True
             self._recording_archive_request_id = getattr(result, 'request_id', '')
@@ -3230,10 +3236,12 @@ class OrchestratorNode(Node):
         segment_index = int(self._trigger_record_active_segment_index)
         total = self._record_trigger_total_segments()
 
-        self.get_logger().info(
-            f'Trigger: STOP_SEGMENT segment={segment_index}')
+        final = segment_index >= total - 1
+        command = RecordingCommand.Request.FINISH if final else RecordingCommand.Request.STOP_SEGMENT
+        label = 'FINISH' if final else 'STOP_SEGMENT'
+        self.get_logger().info(f'Trigger: {label} segment={segment_index}')
         cd_result = self._command_recording(
-            RecordingCommand.Request.STOP_SEGMENT,
+            command,
             task_info=task_info,
             segment_index=segment_index,
         )
@@ -3244,24 +3252,10 @@ class OrchestratorNode(Node):
                 cd_result.response.message
                 if cd_result.response is not None else cd_result.message
             )
-            self.get_logger().error(f'Trigger STOP_SEGMENT failed: {message}')
+            self.get_logger().error(f'Trigger {label} failed: {message}')
             return
 
-        if segment_index >= total - 1:
-            self.get_logger().info('Trigger: FINISH_EPISODE')
-            finish_result = self._command_recording(
-                RecordingCommand.Request.FINISH_EPISODE,
-                task_info=task_info,
-            )
-            if not (finish_result.success
-                    and finish_result.response is not None
-                    and finish_result.response.success):
-                message = (
-                    finish_result.response.message
-                    if finish_result.response is not None
-                    else finish_result.message
-                )
-                self.get_logger().error(f'Trigger FINISH_EPISODE failed: {message}')
+        if final:
             return
 
         next_index = segment_index + 1

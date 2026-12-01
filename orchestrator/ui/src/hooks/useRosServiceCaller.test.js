@@ -71,6 +71,18 @@ describe('pose command connection lifetime', () => {
     await expect(request).resolves.toEqual(expect.objectContaining({ success: true }));
   });
 
+  test.each(['finish', 'finish_episode'])('%s sends the exact episode, including zero', async (command) => {
+    const hook = setup('record');
+    const request = hook.current.sendRecordCommand(command, { fullEpisodeIndex: 0, segmentIndex: 2 });
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const payload = ros.callOnConnection.mock.calls[0][0];
+    expect(payload.args.segment_index).toBe(2);
+    expect(payload.args.task_info.task_type).toBe('record');
+    expect(payload.args.task_info.tags).toContain('recording_full_episode_index:0');
+    ros.emit(payload.id, { values: { success: true } });
+    await request;
+  });
+
   test('accepts a response from the original live connection', async () => {
     const hook = setup();
     const request = hook.current.sendRobotPoseCommand(1, 'test_robot');

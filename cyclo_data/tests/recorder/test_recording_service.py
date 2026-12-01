@@ -1216,6 +1216,77 @@ def test_delete_resolves_alias_of_selected_task(tmp_path, monkeypatch):
     assert published[-1].current_episode_number == 1
 
 
+@pytest.mark.parametrize('fail_commit', [False, True])
+def test_final_save_does_not_need_another_browser_request(tmp_path, monkeypatch, fail_commit):
+    from uuid import uuid4
+    from cyclo_data.recorder import session_manager
+
+    _, service, dm, _, _ = _episode_edit_services(tmp_path, monkeypatch)
+    dm._task_info = SimpleNamespace(task_type='record', task_num='1', task_name='demo')
+    dm.start_recording()
+    segment = Path(dm.get_save_rosbag_path())
+    segment.mkdir(parents=True)
+    (segment / 'bag.mcap').write_bytes(b'recorded payload')
+    (segment / 'metadata.yaml').write_text('rosbag2_bagfile_information: {}')
+    def save_metadata(**kwargs):
+        (segment / 'episode_info.json').write_text(json.dumps({
+            'recording_mode': 'single_segment', 'episode_index': 6,
+            'full_episode_index': 6, 'subtask_index': 0, 'subtask_total': 1,
+        }))
+    dm.save_robotis_metadata = save_metadata
+    service._rosbag = Mock()
+    service._video_recorder = service._camera_info = None
+    service._last_camera_rotations = service._last_image_topics = service._last_camera_info_topics = {}
+    service._finish_episode_lock = RLock()
+    service._finish_episode_thread = None
+    terminal = Event()
+    service._publish_umbrella_status = lambda status, *a, **kw: (
+        terminal.set() if status in (_DataOperationStatus.COMPLETED, _DataOperationStatus.FAILED) else None)
+    req = _request(command=_RecordingCommand.Request.FINISH, robot_type='test', request_id=str(uuid4()))
+    req.task_info = SimpleNamespace(**vars(dm._task_info), tags=['recording_full_episode_index:6'])
+    write = session_manager._atomic_write_json
+    if fail_commit:
+        monkeypatch.setattr(session_manager, '_atomic_write_json', Mock(side_effect=OSError('disk full')))
+
+    service._callback(req, SimpleNamespace())  # Browser drops the reply.
+    assert terminal.wait(3)
+    receipt = service._callback(req, SimpleNamespace())
+    assert receipt.success
+    if fail_commit:
+        assert receipt.archive_state == 'failed'
+        assert (segment / 'episode_info.json').exists()
+        dm.refresh_episode_position()
+        status = dm.get_current_record_status()
+        assert (status.current_episode_number, status.saved_subtask_indices) == (6, [0])
+        thread = service._finish_episode_thread
+        if thread:
+            thread.join(3)
+        monkeypatch.setattr(session_manager, '_atomic_write_json', write)
+        req.command, req.request_id = _RecordingCommand.Request.FINISH_EPISODE, str(uuid4())
+        terminal.clear()
+        assert service._callback(req, SimpleNamespace()).success
+        assert terminal.wait(3)
+    assert service._callback(req, SimpleNamespace()).archive_state == 'completed'
+    assert (segment.parents[1] / '6_0.mcap').read_bytes() == b'recorded payload'
+    assert json.loads((segment.parents[1] / 'episode_info.json').read_text())['episode_index'] == 6
+    assert dm.get_current_full_episode_index() == 7
+    service._rosbag.stop_rosbag.assert_called_once()
+
+
+@pytest.mark.parametrize('target,task,slot,total', [('5', '1', 0, 1), ('6', 'old', 0, 1),
+                                                   ('6', '1', 1, 1), ('6', '1', 0, 2)])
+def test_wrong_final_save_cannot_stop_writers(tmp_path, monkeypatch, target, task, slot, total):
+    _, service, dm, _, _ = _episode_edit_services(tmp_path, monkeypatch, segments=total)
+    dm._task_info = SimpleNamespace(task_type='record', task_num='1', task_name='demo')
+    dm.start_recording()
+    service._rosbag = Mock()
+    req = _request(slot, [f'recording_full_episode_index:{target}'])
+    req.task_info.task_num, req.task_info.task_name = task, 'demo'
+    assert not service._do_stop_and_save(req, SimpleNamespace(), 'FINISH', 'finish').success
+    assert dm.is_recording()
+    service._rosbag.stop_rosbag.assert_not_called()
+
+
 def test_delete_does_not_starve_recording_command_response(tmp_path, monkeypatch):
     edit, recording, dm, request, _ = _episode_edit_services(tmp_path, monkeypatch)
     command_started = Event()

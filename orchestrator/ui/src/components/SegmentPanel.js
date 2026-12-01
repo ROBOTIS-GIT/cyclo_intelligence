@@ -86,13 +86,22 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
   const currentFullEpisodeIndex = Number(recordStatus.currentEpisodeNumber || 0);
   // Take both the task identity and the discard target from the same status.
   // A new task may restart numbering at zero without remounting this panel.
-  const canDiscardEpisode = Boolean(
+  const statusMatchesTask = Boolean(
     recordStatus.topicReceived && recordStatus.taskNum &&
     recordStatus.taskNum === taskInfo.taskNum &&
-    recordStatus.taskName === (taskInfo.taskName || 'idle') &&
+    recordStatus.taskName === (taskInfo.taskName || 'idle')
+  );
+  const canDiscardEpisode = Boolean(
+    statusMatchesTask &&
     (serverRecording || hasServerSavedSubtasks) &&
     !savingInProgress && !serverResetInProgress
   );
+  const expectedSegments = Math.max(1, serverSubtaskCount);
+  const savedSet = new Set(serverSavedSubtaskIndices);
+  const canFinishSaved = statusMatchesTask && !isRecording &&
+    recordStatus.recordPhase === RecordPhase.READY &&
+    !savingInProgress && !serverResetInProgress &&
+    savedSet.size === expectedSegments && [...savedSet].every((i) => i < expectedSegments);
   const firstPendingSlot = useMemo(
     () => slotToServerIdx.findIndex((v) => v === -1),
     [slotToServerIdx]
@@ -307,6 +316,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
     !isRecording &&
     !savingInProgress &&
     !serverResetInProgress &&
+    !canFinishSaved &&
     !planComplete &&
     allSubTasksFilled &&
     taskInfoComplete;
@@ -350,15 +360,28 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
 
   const handleSlotSave = useCallback(
     async (slotIdx) => {
-      if (!isSingleMode && slotIdx !== activeSlotIndex) return;
-      if (!isRecording || savingInProgress) return;
+      if (!canFinishSaved && !isSingleMode && slotIdx !== activeSlotIndex) return;
+      if ((!serverRecording && !canFinishSaved) || !statusMatchesTask || savingInProgress) return;
       if (serverResetInProgress) return;
       if (commandSequenceInProgressRef.current) return;
       commandSequenceInProgressRef.current = true;
       setSavingInProgress(true);
       setOptimisticRecording(false);
-      const isLastSlot = isSingleMode || slotIdx >= plannedCountNumber - 1;
       try {
+        const updatedSlotMap = slotToServerIdx.map((v, i) => (i === slotIdx ? slotIdx : v));
+        const nextPending = updatedSlotMap.findIndex((v) => v === -1);
+        if (canFinishSaved || isSingleMode || nextPending < 0) {
+          const result = await runCommand('Finish episode', canFinishSaved ? 'finish_episode' : 'finish', {
+            fullEpisodeIndex: currentFullEpisodeIndex,
+            segmentIndex: slotIdx,
+          });
+          if (result?.success) {
+            pendingEpisodeResetRef.current = { type: 'finish', fullEpisodeIndex: currentFullEpisodeIndex };
+            setServerResetInProgress(true);
+            dispatch(resetSegmentProgress());
+          }
+          return;
+        }
         const result = await runCommand('Save', 'stop_segment', {
           segmentIndex: slotIdx,
         });
@@ -366,27 +389,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
           return;
         }
 
-        const updatedSlotMap = isSingleMode
-          ? slotToServerIdx
-          : slotToServerIdx.map((v, i) => (i === slotIdx ? slotIdx : v));
-        if (!isSingleMode) {
-          dispatch(setSlotToServerIdx(updatedSlotMap));
-        }
-
-        const nextPending = updatedSlotMap.findIndex((v) => v === -1);
-        if (isLastSlot || nextPending < 0) {
-          const finishResult = await runCommand('Finish episode', 'finish_episode');
-          if (finishResult && finishResult.success) {
-            pendingEpisodeResetRef.current = {
-              type: 'finish',
-              fullEpisodeIndex: currentFullEpisodeIndex,
-            };
-            setServerResetInProgress(true);
-            dispatch(resetSegmentProgress());
-          }
-          return;
-        }
-
+        dispatch(setSlotToServerIdx(updatedSlotMap));
         dispatch(setActiveSlotIndex(nextPending));
         await startRecordingSlot(nextPending);
       } finally {
@@ -398,9 +401,10 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
       activeSlotIndex,
       currentFullEpisodeIndex,
       dispatch,
-      isRecording,
+      serverRecording,
+      statusMatchesTask,
+      canFinishSaved,
       isSingleMode,
-      plannedCountNumber,
       runCommand,
       savingInProgress,
       serverResetInProgress,
@@ -474,8 +478,8 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
     runCommand,
   ]);
 
-  const canSaveSingle =
-    isSingleMode && isRecording && !savingInProgress && !serverResetInProgress;
+  const canSaveRecording = statusMatchesTask && serverRecording && !savingInProgress && !serverResetInProgress;
+  const canSaveSingle = canFinishSaved || (isSingleMode && canSaveRecording);
 
   const handlePrimaryRecordButton = useCallback(async () => {
     if (canSaveSingle) {
@@ -507,7 +511,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
       if (e.key === ' ' || e.code === 'Space') {
         if (canStartRecord) handleRecordStart();
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'x' || e.key === 'X')) {
-        if (isRecording && !savingInProgress && !serverResetInProgress) {
+        if (canFinishSaved || canSaveRecording) {
           handleSlotSave(isSingleMode ? 0 : activeSlotIndex);
         }
       } else if (e.key === 'Escape') {
@@ -520,6 +524,8 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
     return () => window.removeEventListener('keyup', onKeyUp);
   }, [
     activeSlotIndex,
+    canFinishSaved,
+    canSaveRecording,
     canStartRecord,
     handleRecordStart,
     handleSlotSave,
@@ -634,8 +640,8 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
           <MdFiberManualRecord size={20} />
           <span>Record</span>
         </button>
-        <button type="button" title={isSingleMode ? 'Save episode' : 'Save subtask and advance'} aria-label="Save recording"
-          disabled={!isRecording || savingInProgress || serverResetInProgress} onClick={() => handleSlotSave(isSingleMode ? 0 : activeSlotIndex)}
+        <button type="button" title={canFinishSaved ? 'Finish saved episode' : isSingleMode ? 'Save episode' : 'Save subtask and advance'} aria-label="Save recording"
+          disabled={!canSaveRecording && !canFinishSaved} onClick={() => handleSlotSave(isSingleMode ? 0 : activeSlotIndex)}
           className="recording-action h-10 min-w-0 px-2 text-sm flex items-center justify-center gap-1.5 rounded-md border border-gray-300 bg-white text-green-700 hover:bg-green-50 disabled:bg-gray-100 disabled:text-gray-300 disabled:cursor-not-allowed">
           <MdSave size={20} />
           <span>Save</span>

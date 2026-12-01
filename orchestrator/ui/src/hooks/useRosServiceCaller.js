@@ -406,7 +406,11 @@ export function useRosServiceCaller(taskContext) {
             subtask_instruction: subtaskInstruction,
             policy_path: policyPath,
             record_inference_mode: Boolean(taskInfo.recordInferenceMode),
-            tags: [`inference_mode:${inferenceMode}`],
+            tags: [
+              `inference_mode:${inferenceMode}`,
+              ...(Number.isInteger(options.fullEpisodeIndex)
+                ? [`recording_full_episode_index:${options.fullEpisodeIndex}`] : []),
+            ],
             control_hz: Number(taskInfo.controlHz || 100),
             inference_hz: Number(taskInfo.inferenceHz || 15),
             action_steps: Number(taskInfo.actionSteps ?? 0),

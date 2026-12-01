@@ -90,7 +90,7 @@ describe('SegmentPanel discard episode target', () => {
     expect(sendRecordCommand).not.toHaveBeenCalled();
   });
 
-  test('shared toolbar saves using the existing final-segment sequence with inactive shortcuts', async () => {
+  test('final Save is a single targeted request even with inactive shortcuts', async () => {
     const target = document.createElement('div');
     document.body.appendChild(target);
     const { sendRecordCommand } = renderPanel({
@@ -101,13 +101,43 @@ describe('SegmentPanel discard episode target', () => {
       } },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save recording' }));
-    await waitFor(() => expect(sendRecordCommand).toHaveBeenCalledWith('finish_episode', expect.any(Object)));
-    expect(sendRecordCommand.mock.calls.map(([command]) => command)).toEqual(['stop_segment', 'finish_episode']);
+    await waitFor(() => expect(sendRecordCommand).toHaveBeenCalledWith('finish', expect.objectContaining({
+      fullEpisodeIndex: 7, segmentIndex: 1,
+    })));
+    expect(sendRecordCommand).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Discard recording episode' })).toBeDisabled();
     target.remove();
   });
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  test.each([[0, [0]], [2, [0, 1]]])(
+    'idle Save finishes an already saved episode without recording again (plan=%i)',
+    async (count, indices) => {
+      const { store, sendRecordCommand } = renderPanel({ taskOverrides: {
+        plannedCount: count, recordStatus: { subtaskCount: count, savedSubtaskIndices: indices },
+      } });
+      expect(sendRecordCommand).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Save Episode' }));
+      await waitFor(() => expect(sendRecordCommand).toHaveBeenCalledWith(
+        'finish_episode', expect.objectContaining({ fullEpisodeIndex: 7 })
+      ));
+      expect(sendRecordCommand).toHaveBeenCalledTimes(1);
+      act(() => store.dispatch(setRecordStatus({
+        currentEpisodeNumber: 8, currentSubtaskIndex: 0, savedSubtaskIndices: [],
+      })));
+      expect(screen.getByRole('button', { name: 'Record Start' })).toBeEnabled();
+    }
+  );
+
+  test.each([
+    { savedSubtaskIndices: [0], subtaskCount: 2 },
+    { savedSubtaskIndices: [0], subtaskCount: 0, taskNum: 'different' },
+    { savedSubtaskIndices: null, subtaskCount: 0 },
+  ])('idle recovery never guesses a complete episode from partial or stale status', (recordStatus) => {
+    renderPanel({ taskOverrides: { recordStatus } });
+    expect(screen.queryByRole('button', { name: 'Save Episode' })).not.toBeInTheDocument();
   });
 
   test.each([false, true])('remount during saving keeps all recording mutations blocked (running=%s)', (running) => {
@@ -346,12 +376,9 @@ describe('SegmentPanel discard episode target', () => {
 
     await waitFor(() => {
       expect(sendRecordCommand).toHaveBeenCalledWith(
-        'stop_segment',
-        expect.objectContaining({ segmentIndex: 1 })
-      );
-      expect(sendRecordCommand).toHaveBeenCalledWith(
-        'finish_episode',
+        'finish',
         expect.objectContaining({
+          fullEpisodeIndex: 0, segmentIndex: 1,
           subtaskInstruction: ['pick', 'place', 'release'],
         })
       );
@@ -393,7 +420,7 @@ describe('SegmentPanel discard episode target', () => {
 
     await waitFor(() => {
       expect(sendRecordCommand).toHaveBeenCalledWith(
-        'finish_episode',
+        'finish',
         expect.objectContaining({
           subtaskInstruction: ['pick', 'place', 'release'],
         })
@@ -465,7 +492,7 @@ describe('SegmentPanel discard episode target', () => {
 
     await waitFor(() => {
       expect(sendRecordCommand).toHaveBeenCalledWith(
-        'finish_episode',
+        'finish',
         expect.anything()
       );
       expect(store.getState().tasks.slotToServerIdx).toEqual([-1, -1, -1]);
