@@ -55,7 +55,7 @@ function setup({ recording = true, withTheme = false, command = jest.fn().mockRe
 
 test('header identifies the robot and inference state with bordered non-interactive labels', () => {
   setup();
-  expect(screen.queryByRole('heading', { name: 'Operate' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: 'Record & Inference' })).not.toBeInTheDocument();
   expect(screen.getByLabelText('Robot type')).toHaveTextContent('ffw_sg2_rev1');
   expect(screen.getByRole('button', { name: 'Mute recording announcements' })).toHaveAttribute('aria-pressed', 'true');
   expect(screen.getByLabelText('Robot type')).toHaveClass('border', 'border-gray-300');
@@ -272,7 +272,7 @@ test('inference commands live only in the Inference tab and collapsing it preser
   expect(command).not.toHaveBeenCalled();
 });
 
-test('Operate respects the saved dark theme and live theme changes without resetting the session', async () => {
+test('Record & Inference respects the saved dark theme and live theme changes without resetting the session', async () => {
   localStorage.setItem('cyclo_intelligence_theme', 'dark');
   try {
     const { unmount, store, command } = setup({ withTheme: true });

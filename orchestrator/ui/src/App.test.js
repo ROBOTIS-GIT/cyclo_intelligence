@@ -125,8 +125,9 @@ test('shows the supported workflow entries', () => {
 
   expect(screen.getByLabelText('Cyclo Intelligence navigation'))
     .toBeInTheDocument();
-  expect(screen.getByRole('button', { name: 'Operate' }))
-    .toBeInTheDocument();
+  const workspaceButton = screen.getByRole('button', { name: 'Record & Inference' });
+  expect(workspaceButton).toHaveAttribute('title', 'Record & Inference');
+  expect(workspaceButton).toHaveTextContent(/^Record\s*Inference$/);
   expect(screen.getByRole('button', { name: 'Autonomy Studio' }))
     .toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'BT Manager' }))
@@ -160,7 +161,7 @@ test('orders the Cyclo Intelligence navigation into workflow sections', () => {
   const navigation = within(screen.getByLabelText('Cyclo Intelligence navigation'));
   const pageButtons = [
     'Home',
-    'Operate',
+    'Record & Inference',
     'Data Tools',
     'Training Guide',
     'Autonomy Studio',

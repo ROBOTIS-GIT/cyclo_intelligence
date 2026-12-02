@@ -1,6 +1,6 @@
 # Recording Alongside Inference
 
-Recording and inference share the Operate workspace but have independent
+Recording and inference share the Record & Inference workspace but have independent
 lifecycles. Record and Inference tabs select settings, not execution modes.
 
 ## Workflow

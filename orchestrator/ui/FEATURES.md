@@ -20,7 +20,7 @@ Initial setup page (robot type selection, HuggingFace login).
 
 ---
 
-### Operate: Record Tab
+### Record & Inference: Record Tab
 **File**: `pages/OperationWorkspace.js`
 
 Record and Inference share camera, robot, and topic monitoring views. The tabs
@@ -84,7 +84,7 @@ Model training page.
 
 ---
 
-### Operate: Inference Tab
+### Record & Inference: Inference Tab
 **File**: `pages/OperationWorkspace.js`
 
 Inference settings in the shared workspace. Start, Stop, and Clear belong to

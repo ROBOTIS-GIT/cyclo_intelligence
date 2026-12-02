@@ -406,9 +406,13 @@ function App() {
               'bg-gray-300 dark:bg-slate-700': page === PageType.RECORD || page === PageType.INFERENCE,
             })}
             onClick={handleRecordPageNavigation}
+            title="Record & Inference"
+            aria-label="Record & Inference"
           >
             <BsJoystick size={32} className="mb-1.5" aria-hidden="true" />
-            <span className="mt-1 text-sm">Operate</span>
+            <span className="mt-1 text-center text-sm leading-tight">
+              Record<br />Inference
+            </span>
           </button>
           {/* Edit dataset page button */}
           <button
