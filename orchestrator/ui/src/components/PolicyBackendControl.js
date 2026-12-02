@@ -279,7 +279,7 @@ function WorkerControl({ serviceType, runtime, isActive }) {
   );
 
   return (
-    <div className="mb-3">
+    <section aria-label={label} className="mb-3 min-w-0 rounded-lg border border-gray-300 p-2.5 dark:border-slate-600">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="text-sm font-semibold text-gray-700">{label}</div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -466,6 +466,6 @@ function WorkerControl({ serviceType, runtime, isActive }) {
         endpoint={HUGGINGFACE_ENDPOINT}
         defaultLabel="Hugging Face"
       />
-    </div>
+    </section>
   );
 }
