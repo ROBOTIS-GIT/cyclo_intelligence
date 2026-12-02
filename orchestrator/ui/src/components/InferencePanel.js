@@ -781,6 +781,28 @@ const InferencePanel = ({ embedded = false, isActive = true }) => {
       {(isRobotMode || poseReturning) && <hr className="my-2 border-gray-300" />}
       <SavedPoseControlPanel />
 
+      {isRobotMode && <>
+      <hr className="my-3 border-gray-300" />
+      <div className="flex items-center mb-2.5">
+        <div className={clsx(classLabel, 'flex items-center gap-1')}>
+          <Tooltip
+            content="Automatically start recording with inference and save on Stop, using the task and subtask settings in the Record tab. Configure recording before Start. A recording started manually is not stopped automatically."
+          >
+            <MdInfoOutline aria-label="About recording during inference" className="shrink-0 text-gray-400 hover:text-gray-600 cursor-help" size={14} />
+          </Tooltip>
+          <label htmlFor="inference-auto-record">Record</label>
+        </div>
+        <input id="inference-auto-record" type="checkbox" className="h-4 w-4 shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+          checked={Boolean(info.recordInferenceMode)}
+          disabled={disabled || ![InferencePhase.READY, InferencePhase.PAUSED].includes(inferenceStatus.inferencePhase)
+            || inferenceStatus.runtimeState === 'preparing'}
+          onChange={(event) => {
+            dispatch(setInferenceTaskInfo({ recordInferenceMode: event.target.checked }));
+            dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
+          }} />
+      </div>
+      </>}
+
       <FileBrowserModal
         isOpen={showPolicyBrowser}
         onClose={() => setShowPolicyBrowser(false)}

@@ -80,6 +80,27 @@ const renderPanel = ({
 };
 
 describe('InferencePanel initial pose sync settings', () => {
+  test('Record defaults off below Slow Start with a separator and can be enabled', () => {
+    const { store } = renderPanel({ inferenceMode: 'robot' });
+    const record = screen.getByRole('checkbox', { name: 'Record' });
+    expect(record).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Slow Start' }).compareDocumentPosition(record))
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(record.parentElement.previousElementSibling.tagName).toBe('HR');
+    expect(screen.getByText('Record').parentElement).toHaveClass('w-28');
+    expect(screen.getByLabelText('About recording during inference').parentElement)
+      .toHaveAttribute('title', expect.stringContaining('Automatically start recording with inference and save on Stop'));
+    fireEvent.click(record);
+    expect(record).toBeChecked();
+    expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(true);
+    fireEvent.click(record);
+    expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(false);
+  });
+  test.each([InferencePhase.LOADING, InferencePhase.INFERENCING, InferencePhase.SYNCING])(
+    'Record cannot change during active phase %s', (inferencePhase) => {
+      renderPanel({ inferencePhase, inferenceMode: 'robot' });
+      expect(screen.getByRole('checkbox', { name: 'Record' })).toBeDisabled();
+    });
   test('deploy labels wrap and action requests use a full-width mobile row', () => {
     renderPanel({ inferenceMode: 'robot' });
     for (const label of ['3D Sim Deploy', 'Real Robot Deploy']) {
@@ -206,10 +227,10 @@ describe('InferencePanel initial pose sync settings', () => {
     }
   );
 
-  test('groups model settings, execution settings, and saved pose without recording or evaluation tools', () => {
+  test('groups model settings, execution settings, saved pose, and automatic recording', () => {
     renderPanel({ inferenceMode: 'robot', policyId: 'lerobot:groot' });
     const separators = screen.getAllByRole('separator');
-    expect(separators).toHaveLength(2);
+    expect(separators).toHaveLength(3);
     const ordered = [
       screen.getByPlaceholderText('Enter Policy Path or Repo ID'),
       screen.getByPlaceholderText('Enter Task Instruction'),
@@ -221,6 +242,8 @@ describe('InferencePanel initial pose sync settings', () => {
       screen.getByRole('spinbutton', { name: 'Slow Start duration' }),
       separators[1],
       screen.getByRole('region', { name: 'Saved Initial Pose' }),
+      separators[2],
+      screen.getByRole('checkbox', { name: 'Record' }),
     ];
     ordered.slice(1).forEach((element, index) => {
       expect(ordered[index].compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)
@@ -233,6 +256,7 @@ describe('InferencePanel initial pose sync settings', () => {
   test('does not leave separators for hidden robot-only tools in simulation', () => {
     renderPanel({ inferenceMode: 'simulation' });
     expect(screen.getAllByRole('separator')).toHaveLength(1);
+    expect(screen.queryByRole('checkbox', { name: 'Record' })).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Saved Initial Pose' })).not.toBeInTheDocument();
   });
 

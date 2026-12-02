@@ -608,7 +608,7 @@ class InitialPoseSyncOrchestratorTest(unittest.TestCase):
             self.assertEqual(sorted(result.result() for result in attempts), [False, True])
         node._forward_recording.assert_called_once()
 
-    def prepare_async_load(self, client):
+    def prepare_async_load(self, client, *, record=False, inference_mode='robot'):
         self.node.container_service_client = None
         self.node._client_cb_group = object()
         self.node.init_robot_control_parameters_from_user_task = Mock()
@@ -621,11 +621,163 @@ class InitialPoseSyncOrchestratorTest(unittest.TestCase):
                 SendCommand.Request(command=SendCommand.Request.START_INFERENCE,
                                     task_info=TaskInfo(task_type='inference', policy_path='/models/new',
                                                        policy_id='lerobot:act', control_hz=80,
-                                                       inference_hz=20, chunk_align_window_s=0.25)),
+                                                       inference_hz=20, chunk_align_window_s=0.25,
+                                                       record_inference_mode=record, inference_mode=inference_mode)),
                 SendCommand.Response(),
             )
         self.assertTrue(response.success, response.message)
         return thread.call_args.kwargs['target']
+
+    def test_linked_recording_uses_record_settings_and_saves_only_after_pause_ack(self):
+        node = self.node
+        record = TaskInfo(task_type='record', task_num='42', task_name='demo')
+        node._cache_ui_task_info(record, 'SET_TASK_INFO')
+        ok = SimpleNamespace(success=True, response=SimpleNamespace(success=True))
+        node._forward_recording = Mock(return_value=ok)
+        client = Mock()
+        load = self.prepare_async_load(client, record=True)
+        node._forward_recording.assert_not_called()
+
+        def rpc(command, **kwargs):
+            if command == ContainerServiceClient.CMD_LOAD:
+                node._forward_recording.assert_not_called()
+            if command == ContainerServiceClient.CMD_START:
+                self.assertTrue(node.on_recording)
+                self.assertEqual(node._recording_task_info, record)
+            return SimpleNamespace(success=True, message='ok', data={})
+
+        client.inference_command.side_effect = rpc
+        load()
+        stop = SendCommand.Request(command=SendCommand.Request.STOP_INFERENCE)
+        client.inference_command.side_effect = [SimpleNamespace(success=False, message='busy'),
+                                               SimpleNamespace(success=True, message='paused')]
+        self.assertFalse(node.user_interaction_callback(stop, SendCommand.Response()).success)
+        self.assertTrue(node.on_recording)
+        self.assertTrue(node.user_interaction_callback(stop, SendCommand.Response()).success)
+        self.assertFalse(node.on_recording)
+        self.assertEqual([c.args[0] for c in node._forward_recording.call_args_list],
+                         [RecordingCommand.Request.START_SEGMENT, RecordingCommand.Request.FINISH])
+
+    def test_linked_subtasks_save_without_starting_next_or_claiming_manual_record(self):
+        node = self.node
+        req = RecordingCommand.Request
+        task = TaskInfo(task_type='record', task_num='42', subtask_instruction=['a', 'b'])
+        node._cache_ui_task_info(task, 'SET_TASK_INFO')
+        node._forward_recording = Mock(return_value=SimpleNamespace(success=True, response=SimpleNamespace(success=True)))
+        with node._record_with_start(self.client, True, node._inference_stop_generation):
+            self.assertTrue(node.on_recording)
+        node._save_linked_recording(self.client)
+        self.assertFalse(node.on_recording)
+        self.assertEqual(node._forward_recording.call_args.args[0], req.STOP_SEGMENT)
+        node._command_recording(req.START_SEGMENT, task, 1)
+        with node._record_with_start(self.client, True, node._inference_stop_generation):
+            pass
+        node._save_linked_recording(self.client)
+        self.assertTrue(node.on_recording)
+        self.assertEqual(node._forward_recording.call_count, 3)
+
+    def test_checked_start_requires_recorder_ack_unchecked_start_does_not(self):
+        node = self.node
+        node._prepared_record_task_info = None
+        node._forward_recording = Mock()
+        with self.assertRaisesRegex(ValueError, 'task number'):
+            with node._record_with_start(self.client, True, node._inference_stop_generation):
+                self.fail('must not start inference')
+        with node._record_with_start(self.client, False, node._inference_stop_generation):
+            pass
+        node._forward_recording.assert_not_called()
+        node._cache_ui_task_info(TaskInfo(task_type='record', task_num='42'), 'SET_TASK_INFO')
+        node._forward_recording.return_value = SimpleNamespace(success=False, response=None, message='disk error')
+        with self.assertRaisesRegex(ValueError, 'disk error'):
+            with node._record_with_start(self.client, True, node._inference_stop_generation):
+                self.fail('must not start inference')
+        self.assertFalse(node.on_recording)
+
+    def test_record_configuration_is_checked_before_load_or_resume(self):
+        for command in (SendCommand.Request.START_INFERENCE, SendCommand.Request.RESUME_INFERENCE):
+            with self.subTest(command=command):
+                self.node._prepared_record_task_info = None
+                self.node.init_robot_control_parameters_from_user_task = Mock()
+                response = self.node.user_interaction_callback(SendCommand.Request(
+                    command=command, task_info=TaskInfo(task_type='inference', record_inference_mode=True, inference_mode='robot')),
+                    SendCommand.Response())
+                self.assertFalse(response.success)
+                self.assertIn('Record', response.message)
+                self.node.init_robot_control_parameters_from_user_task.assert_not_called()
+                self.assertFalse(self.client.calls)
+
+    def test_simulation_ignores_checked_record_without_record_settings(self):
+        self.node._prepared_record_task_info = None
+        self.node._forward_recording = Mock()
+        client = Mock()
+        client.inference_command.return_value = SimpleNamespace(success=True, message='ok', data={})
+        load = self.prepare_async_load(client, record=True, inference_mode='simulation')
+        load()
+        self.node._forward_recording.assert_not_called()
+        self.assertEqual([c.args[0] for c in client.inference_command.call_args_list],
+                         [ContainerServiceClient.CMD_LOAD, ContainerServiceClient.CMD_START])
+        self.node._resume_inference_client(
+            client, task_instruction='', publish_to_robot=False,
+            initial_pose_sync_duration_s=5, record=True)
+        self.node._forward_recording.assert_not_called()
+
+    def test_uncertain_start_only_saves_after_confirmed_pause(self):
+        node = self.node
+        node._cache_ui_task_info(TaskInfo(task_type='record', task_num='42'), 'SET_TASK_INFO')
+        node._forward_recording = Mock(return_value=SimpleNamespace(success=True, response=SimpleNamespace(success=True)))
+        self.client.pause_results = [SimpleNamespace(success=False, message='timeout')]
+        with self.assertRaisesRegex(RuntimeError, 'lost reply'):
+            with node._record_with_start(self.client, True, node._inference_stop_generation):
+                raise RuntimeError('lost reply')
+        self.assertTrue(node.on_recording)
+        self.assertIs(node._linked_recording_client, self.client)
+        self.assertEqual(node._forward_recording.call_count, 1)
+        self.assertEqual(self.client.calls, [ContainerServiceClient.CMD_PAUSE])
+
+    def test_stop_during_record_start_prevents_inference_and_preserves_data(self):
+        node = self.node
+        node._cache_ui_task_info(TaskInfo(task_type='record', task_num='42'), 'SET_TASK_INFO')
+        def record(command, **kwargs):
+            if command == RecordingCommand.Request.START_SEGMENT:
+                node._inference_stop_generation += 1
+            return SimpleNamespace(success=True, response=SimpleNamespace(success=True))
+        node._forward_recording = Mock(side_effect=record)
+        with self.assertRaisesRegex(ValueError, 'cancelled'):
+            with node._record_with_start(self.client, True, node._inference_stop_generation):
+                self.fail('must not start inference after Stop')
+        self.assertFalse(node.on_recording)
+        self.assertEqual(node._forward_recording.call_args.args[0], RecordingCommand.Request.FINISH)
+
+    def test_failed_linked_save_is_retryable_and_never_discards(self):
+        node = self.node
+        node._cache_ui_task_info(TaskInfo(task_type='record', task_num='42'), 'SET_TASK_INFO')
+        ok = SimpleNamespace(success=True, response=SimpleNamespace(success=True))
+        node._forward_recording = Mock(side_effect=[
+            ok, SimpleNamespace(success=False, response=None, message='recorder busy'), ok])
+        with node._record_with_start(self.client, True, node._inference_stop_generation):
+            pass
+        with self.assertRaisesRegex(ValueError, 'recorder busy'):
+            node._save_linked_recording(self.client)
+        self.assertTrue(node.on_recording)
+        node._save_linked_recording(self.client)
+        node._save_linked_recording(self.client)
+        self.assertEqual([c.args[0] for c in node._forward_recording.call_args_list], [
+            RecordingCommand.Request.START_SEGMENT, RecordingCommand.Request.FINISH,
+            RecordingCommand.Request.FINISH])
+
+    def test_manual_replacement_is_not_saved_by_linked_stop(self):
+        node = self.node
+        req = RecordingCommand.Request
+        task = TaskInfo(task_type='record', task_num='42')
+        node._cache_ui_task_info(task, 'SET_TASK_INFO')
+        node._forward_recording = Mock(return_value=SimpleNamespace(success=True, response=SimpleNamespace(success=True)))
+        with node._record_with_start(self.client, True, node._inference_stop_generation):
+            pass
+        node._command_recording(req.DISCARD_EPISODE)
+        node._command_recording(req.START_SEGMENT, task)
+        node._save_linked_recording(self.client)
+        self.assertTrue(node.on_recording)
+        self.assertEqual(node._forward_recording.call_count, 3)
 
     def resume_request(self, command):
         self.client._service_prefix = '/lerobot'

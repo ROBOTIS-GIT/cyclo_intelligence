@@ -11,9 +11,18 @@ lifecycles. Record and Inference tabs select settings, not execution modes.
   paused (including teleop intervention), or cleared.
 - Save/Discard and the leader right/left buttons operate the recording session.
   Existing next-subtask behavior is preserved.
-- Inference Start, Stop, Clear, model changes, and tab switches do not save,
-  discard, or relabel an ongoing recording. Recording commands do not start,
-  pause, or unload inference.
+- **Record** is unchecked by default. When checked in Real Robot Deploy, Start or Resume uses
+  the prepared Record task. On a fresh load it starts the recorder after
+  loading and before starting the policy. Uncheck Record to run inference alone.
+  The checkbox is hidden in 3D Sim Deploy, which never starts automatic recording.
+- Missing Record settings reject Start before model loading. A rejected or
+  unconfirmed recorder start does not issue policy START/RESUME. If a policy
+  start reply is lost, the recorder is saved only after a confirmed Pause;
+  otherwise recording is retained for manual recovery in Record.
+- Stop (or Clear) saves only a recording started this way. For a subtask
+  plan it saves the current segment; the last segment completes the episode.
+  Teleop handoff does not end the recording. A manually started recording
+  is never taken over, and recording commands never start or stop inference.
 - Common camera, robot, and topic views stay mounted across tab switches.
   Shortcuts apply only to the active tab; typing into a field does not run them.
 
@@ -42,7 +51,8 @@ Archival acknowledgement is not completion: the task stays owned until the
 recorder reports completion, or remains available for retry after an error.
 Concurrent commands for the same subsystem receive a busy error instead of
 occupying ROS executor threads. A pending recording command does not block
-inference commands or conversion submissions.
+unlinked inference commands or conversion submissions. Linked Start waits for
+recorder acknowledgement; linked Stop pauses inference before requesting Save.
 
 Recording commands carry a UUID receipt ID. An acknowledgement timeout triggers
 `RecordingCommand.GET_RESULT`, never a repeat of the original Save/Discard.

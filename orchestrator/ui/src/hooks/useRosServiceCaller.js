@@ -405,7 +405,8 @@ export function useRosServiceCaller(taskContext) {
             task_instruction: taskInstruction,
             subtask_instruction: subtaskInstruction,
             policy_path: policyPath,
-            record_inference_mode: Boolean(taskInfo.recordInferenceMode),
+            record_inference_mode: Boolean(taskInfo.recordInferenceMode) &&
+              (!['start_inference', 'resume_inference'].includes(command) || inferenceMode === 'robot'),
             tags: [
               `inference_mode:${inferenceMode}`,
               ...(Number.isInteger(options.fullEpisodeIndex)

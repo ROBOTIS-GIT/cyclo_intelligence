@@ -51,6 +51,21 @@ describe('pose command connection lifetime', () => {
     }
   });
 
+  test.each(['start_inference', 'resume_inference'])('%s records only for the effective robot deploy mode', async (command) => {
+    const hook = setup('inference');
+    act(() => store.dispatch(setInferenceTaskInfo({ inferenceMode: 'robot', recordInferenceMode: true })));
+    for (const mode of ['simulation', 'robot']) {
+      ros.callOnConnection.mockClear();
+      const request = hook.current.sendRecordCommand(command, { inferenceMode: mode });
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info.record_inference_mode).toBe(mode === 'robot');
+      ros.emit(payload.id, { values: { success: true } });
+      await request;
+    }
+    expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(true);
+  });
+
   test('Prepare uses current Record fields even when called from inference', async () => {
     const hook = setup('inference');
     act(() => {

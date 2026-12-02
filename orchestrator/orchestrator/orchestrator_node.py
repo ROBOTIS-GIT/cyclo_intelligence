@@ -162,6 +162,7 @@ class OrchestratorNode(Node):
         self._conversion_command_lock = threading.RLock()
         self._loaded_inference_instruction = None
         self._recording_task_info = None
+        self._linked_recording_client = None
         self._recording_start_command = None
         self._recording_finishing = False
         self._recording_archive_request_id = ''
@@ -538,6 +539,79 @@ class OrchestratorNode(Node):
                 segment_index = getattr(self, '_trigger_record_next_segment_index', 0)
             return self._command_recording(command, task_info, segment_index)
 
+    def _validate_linked_recording(self):
+        # Caller holds the recording lock; repeat after LOAD because tasks may change.
+        if self.on_recording:
+            return
+        task = getattr(self, '_prepared_record_task_info', None)
+        if not task or not task.task_num.strip() or any(
+                not value.strip() for value in task.subtask_instruction):
+            raise ValueError('Complete the task number and planned subtasks in Record, or uncheck Record')
+        if getattr(self, '_recording_finishing', False):
+            raise ValueError('Wait for recording Save to finish in the Record tab')
+        if not self.robot_type or self.communicator is None:
+            raise ValueError('Select a robot and prepare the Record session')
+        owned_task = getattr(self, '_recording_task_info', None)
+        if (owned_task is not None and self._task_info_record_signature(task)
+                != self._task_info_record_signature(owned_task)):
+            raise ValueError('Save or Discard the pending episode in Record before changing tasks')
+        if self._trigger_record_next_segment_index >= self._record_trigger_total_segments():
+            raise ValueError('Finish the pending episode in Record before starting inference')
+
+    @contextmanager
+    def _record_with_start(self, client, enabled, stop_generation):
+        """Arm the existing Record session after LOAD, immediately before START/RESUME."""
+        if not enabled:
+            yield
+            return
+
+        def check_session():
+            with self._state_lock:
+                if (self.container_service_client is not client
+                        or getattr(self, '_inference_cleanup_client', None) is client
+                        or self._inference_stop_generation != stop_generation):
+                    raise ValueError('Inference Start cancelled before recording was ready')
+
+        started = False
+        try:
+            with self._command_scope(self._recording_command_lock):
+                check_session()
+                self._validate_linked_recording()
+                if not self.on_recording:
+                    task = self._prepared_record_task_info
+                    slot = self._trigger_record_next_segment_index
+                    result = self._command_recording(RecordingCommand.Request.START_SEGMENT, task, slot)
+                    if not (result.success and result.response and result.response.success):
+                        message = result.response.message if result.response else result.message
+                        raise ValueError(f'Record start not confirmed: {message}. Check the Record tab.')
+                    self._linked_recording_client = client
+                    started = True
+                check_session()
+            yield
+            check_session()
+        except Exception:
+            if started:
+                # A timeout is not proof that START failed. Stop before saving;
+                # retain the recording for manual recovery if Stop is unconfirmed.
+                stopped = self._pause_inference_client(client)
+                if stopped.success:
+                    self._save_linked_recording(client)
+            raise
+
+    def _save_linked_recording(self, client):
+        if getattr(self, '_linked_recording_client', None) is not client:
+            return
+        with self._command_scope(self._recording_command_lock):
+            if self._linked_recording_client is not client or not self.on_recording:
+                return
+            slot = self._trigger_record_active_segment_index
+            req = RecordingCommand.Request
+            command = req.FINISH if slot + 1 >= self._record_trigger_total_segments() else req.STOP_SEGMENT
+            result = self._command_recording(command, segment_index=slot)
+            if not (result.success and result.response and result.response.success):
+                message = result.response.message if result.response else result.message
+                raise ValueError(f'Record save not confirmed: {message}. Check the Record tab before retrying.')
+
     def _command_recording(self, command, task_info=None, segment_index=0):
         """One recording lifecycle for UI and leader commands, independent of inference."""
         req = RecordingCommand.Request
@@ -602,6 +676,8 @@ class OrchestratorNode(Node):
         req = RecordingCommand.Request
         if not (result.success and result.response is not None and result.response.success):
             return
+        # A manual Save/Discard or a subsequent Start ends ownership of that segment.
+        self._linked_recording_client = None
         if command in (req.START, req.START_SEGMENT):
             self._recording_task_info = deepcopy(task_info)
             self._recording_start_command = command
@@ -662,6 +738,7 @@ class OrchestratorNode(Node):
                 self._apply_archive_receipt(result.response)
 
     def _clear_recording_owner(self):
+        self._linked_recording_client = None
         self._recording_task_info = None
         self._recording_start_command = None
         self._recording_finishing = False
@@ -1487,7 +1564,7 @@ class OrchestratorNode(Node):
 
     def _resume_inference_client(
         self, client, *, task_instruction, publish_to_robot,
-        initial_pose_sync_duration_s, restart_timer=False, action_steps=None,
+        initial_pose_sync_duration_s, restart_timer=False, action_steps=None, record=False,
     ):
         # LOAD and cleanup run on background threads. Do not queue a stale
         # RESUME behind their long RPCs or hold the state lock during transport.
@@ -1504,12 +1581,15 @@ class OrchestratorNode(Node):
             with self._state_lock:
                 stop_generation = self._inference_stop_generation
                 check_owner()
-            result = client.inference_command(
-                ContainerServiceClient.CMD_RESUME,
-                task_instruction=task_instruction,
-                publish_to_robot=publish_to_robot,
-                **({} if action_steps is None else {'action_steps': action_steps}),
-            )
+            with self._record_with_start(client, record and publish_to_robot, stop_generation):
+                result = client.inference_command(
+                    ContainerServiceClient.CMD_RESUME,
+                    task_instruction=task_instruction,
+                    publish_to_robot=publish_to_robot,
+                    **({} if action_steps is None else {'action_steps': action_steps}),
+                )
+                if record and not result.success:
+                    raise RuntimeError(result.message or 'RESUME failed')
             with self._state_lock:
                 check_owner()
                 if result.success:
@@ -1802,6 +1882,13 @@ class OrchestratorNode(Node):
         Dispatch independent recording and inference lifecycle commands.
         """
         try:
+            if (request.command in (SendCommand.Request.START_INFERENCE, SendCommand.Request.RESUME_INFERENCE)
+                    and getattr(request.task_info, 'record_inference_mode', False)
+                    and (getattr(self, '_loaded_inference_publish_to_robot', False)
+                         if request.command == SendCommand.Request.RESUME_INFERENCE
+                         else publish_to_robot_from_task_info(request.task_info))):
+                with self._command_scope(self._recording_command_lock, blocking=False):
+                    self._validate_linked_recording()
             if (request.command == SendCommand.Request.FINISH
                     and request.task_info.task_type == 'inference'):
                 with self._state_lock:
@@ -2074,6 +2161,7 @@ class OrchestratorNode(Node):
                             initial_pose_sync_duration_s=loaded_initial_pose_sync_duration_s,
                             restart_timer=True,
                             action_steps=getattr(task_info, 'action_steps', 0),
+                            record=getattr(task_info, 'record_inference_mode', False),
                         )
                         if resume_result.success:
                             needs_initial_pose_sync = (
@@ -2121,6 +2209,7 @@ class OrchestratorNode(Node):
                     new_client.connect()
                     with self._state_lock:
                         self.container_service_client = new_client
+                        stop_generation = self._inference_stop_generation
 
                     self._publish_inference_phase(InferenceStatus.LOADING)
 
@@ -2221,14 +2310,15 @@ class OrchestratorNode(Node):
                                     f'LOAD ok action_keys={action_keys}'
                                 )
 
-                                start_result = client.inference_command(
-                                    ContainerServiceClient.CMD_START,
-                                    publish_to_robot=publish_to_robot,
-                                )
+                                with self._record_with_start(client, getattr(task_info, 'record_inference_mode', False) and publish_to_robot, stop_generation):
+                                    start_result = client.inference_command(
+                                        ContainerServiceClient.CMD_START,
+                                        publish_to_robot=publish_to_robot,
+                                    )
+                                    if not start_result.success:
+                                        raise RuntimeError(f'Async START failed: {start_result.message}')
                                 if not _owns_session():
                                     return
-                                if not start_result.success:
-                                    raise RuntimeError(f'Async START failed: {start_result.message}')
 
                                 with self._state_lock:
                                     if not _owns_session():
@@ -2499,6 +2589,7 @@ class OrchestratorNode(Node):
                         self._publish_inference_phase(
                             InferenceStatus.PAUSED,
                         )
+                        self._save_linked_recording(client)
                     response.success = result.success
                     response.message = result.message or 'Inference paused'
                 else:
@@ -2530,6 +2621,7 @@ class OrchestratorNode(Node):
                         publish_to_robot=loaded_publish_to_robot,
                         initial_pose_sync_duration_s=loaded_initial_pose_sync_duration_s,
                         action_steps=None if resume_action_steps == -1 else resume_action_steps,
+                        record=getattr(request.task_info, 'record_inference_mode', False),
                     )
                     response.success = result.success
                     response.message = result.message or 'Inference resumed'
@@ -3116,6 +3208,7 @@ class OrchestratorNode(Node):
                         stopped = client.inference_command(ContainerServiceClient.CMD_STOP)
                         if not stopped.success:
                             raise RuntimeError(f'STOP rejected: {stopped.message}')
+                    self._save_linked_recording(client)
                     with self._state_lock:
                         if self.container_service_client is not client:
                             completed = True
