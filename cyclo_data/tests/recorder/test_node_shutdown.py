@@ -40,6 +40,8 @@ def _signal_during_wait(signum):
 
     node = SimpleNamespace(
         _recording=SimpleNamespace(shutdown=stop_recording),
+        _inference_recording=SimpleNamespace(shutdown=lambda: calls.append('inference_recording')),
+        _transcoder=SimpleNamespace(shutdown=lambda **kw: calls.append('transcoder')),
         _hub=SimpleNamespace(shutdown=lambda: calls.append('hub')),
         _conversion=SimpleNamespace(shutdown=lambda: calls.append('conversion')),
         destroy_node=lambda: calls.append('node'),
@@ -75,7 +77,8 @@ def _signal_during_wait(signum):
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), 'exec'), namespace)
     namespace['main']()
     assert delivered
-    assert calls == ['recording', 'hub', 'conversion', 'executor', 'node', 'context']
+    assert calls == ['recording', 'inference_recording', 'hub', 'conversion',
+                     'transcoder', 'executor', 'node', 'context']
     assert {sig: signal.getsignal(sig) for sig in original_handlers} == original_handlers
 
 
@@ -87,6 +90,23 @@ def test_signal_during_wait_does_not_deadlock_teardown(signum):
     except subprocess.TimeoutExpired as exc:
         pytest.fail(f'Signal handler blocked teardown:\n{exc.stderr}')
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('launch_file', [
+    'cyclo_data/launch/main.launch.py',
+    'orchestrator/launch/cyclo_intelligence_bringup.launch.py',
+])
+def test_data_launch_allows_both_recorder_stop_waits(launch_file):
+    root = Path(__file__).resolve().parents[3]
+    tree = ast.parse((root / launch_file).read_text())
+    nodes = [item for item in ast.walk(tree) if isinstance(item, ast.Call)
+             and isinstance(item.func, ast.Name) and item.func.id == 'Node']
+    data_nodes = [item for item in nodes if any(
+        kw.arg == 'package' and isinstance(kw.value, ast.Constant) and kw.value.value == 'cyclo_data'
+        for kw in item.keywords)]
+    assert len(data_nodes) == 1
+    grace = next(kw.value.value for kw in data_nodes[0].keywords if kw.arg == 'sigterm_timeout')
+    assert float(grace) >= 2 * 3 + 2
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@
 # mode
 uint8 MERGE = 0
 uint8 DELETE = 1
+uint8 DELETE_REVIEWED = 2
 
 uint8 mode
 
@@ -26,6 +27,8 @@ uint16[] delete_episode_num
 # When true, the surviving episodes are renumbered to a contiguous 0..N-1
 # range after deletion (folder rename + episode_info.json patch).
 bool delete_compact
+# DELETE_REVIEWED requires one episode index and its opaque replay revision.
+string expected_episode_revision
 
 ---
 bool success

@@ -24,6 +24,12 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 
+def episode_revision(path: Path) -> str:
+    """Opaque local revision; renumbering/replacing a directory invalidates it."""
+    stat = path.stat()
+    return f'{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_ctime_ns:x}'
+
+
 class MetadataManager:
     """
     Manager for ROSbag metadata files.

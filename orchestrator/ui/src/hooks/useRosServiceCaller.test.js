@@ -1,9 +1,9 @@
 import React from 'react';
 import { EventEmitter } from 'events';
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { configureStore } from '@reduxjs/toolkit';
 import { Provider } from 'react-redux';
-import taskReducer from '../features/tasks/taskSlice';
+import taskReducer, { setInferenceTaskInfo, setRecordTaskInfo, setRecordStatus } from '../features/tasks/taskSlice';
 import rosConnectionManager from '../utils/rosConnectionManager';
 import {
   buildInitialPoseSyncTaskInfo,
@@ -16,6 +16,7 @@ import {
 describe('pose command connection lifetime', () => {
   let ros;
   let current;
+  let store;
 
   beforeEach(() => {
     ros = Object.assign(new EventEmitter(), {
@@ -27,15 +28,96 @@ describe('pose command connection lifetime', () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  function setup() {
-    const store = configureStore({ reducer: {
+  function setup(taskContext) {
+    store = configureStore({ reducer: {
       tasks: taskReducer,
       training: () => ({}), editDataset: () => ({}), ui: () => ({}),
       ros: () => ({ rosbridgeUrl: 'ws://test' }),
     } });
     const wrapper = ({ children }) => <Provider store={store}>{children}</Provider>;
-    return renderHook(() => useRosServiceCaller(), { wrapper }).result;
+    return renderHook(() => useRosServiceCaller(taskContext), { wrapper }).result;
   }
+
+  test.each(['record', 'inference'])('explicit %s context binds autosync, but Prepare always uses Record', async (taskContext) => {
+    const hook = setup(taskContext);
+    for (const command of ['set_task_info', 'prepare_session']) {
+      ros.callOnConnection.mockClear();
+      const request = hook.current.sendRecordCommand(command);
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info.task_type).toBe(command === 'prepare_session' ? 'record' : taskContext);
+      ros.emit(payload.id, { values: { success: true } });
+      await expect(request).resolves.toEqual(expect.objectContaining({ success: true }));
+    }
+  });
+
+  test.each(['start_inference', 'resume_inference'])('%s records only for the effective robot deploy mode', async (command) => {
+    const hook = setup('inference');
+    act(() => store.dispatch(setInferenceTaskInfo({ inferenceMode: 'robot', recordInferenceMode: true })));
+    for (const mode of ['simulation', 'robot']) {
+      ros.callOnConnection.mockClear();
+      const request = hook.current.sendRecordCommand(command, { inferenceMode: mode });
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info.record_inference_mode).toBe(mode === 'robot');
+      ros.emit(payload.id, { values: { success: true } });
+      await request;
+    }
+    expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(true);
+  });
+
+  test('Prepare uses current Record fields even when called from inference', async () => {
+    const hook = setup('inference');
+    act(() => {
+      store.dispatch(setRecordTaskInfo({ taskNum: 'other-record', taskName: 'other' }));
+      store.dispatch(setInferenceTaskInfo({
+        taskInstruction: ['current instruction'],
+        policyPath: '/models/current', inferenceHz: 23, controlHz: 60,
+      }));
+    });
+    const request = hook.current.sendRecordCommand('prepare_session');
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const payload = ros.callOnConnection.mock.calls[0][0];
+    expect(payload.args.task_info).toMatchObject({
+      task_type: 'record', task_num: 'other-record', task_name: 'other', policy_path: '',
+    });
+    expect(ros.callOnConnection).toHaveBeenCalledTimes(1);
+    ros.emit(payload.id, { values: { success: true } });
+    await expect(request).resolves.toEqual(expect.objectContaining({ success: true }));
+  });
+
+  test.each(['finish', 'finish_episode'])('%s sends the exact episode, including zero', async (command) => {
+    const hook = setup('record');
+    const request = hook.current.sendRecordCommand(command, { fullEpisodeIndex: 0, segmentIndex: 2 });
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const payload = ros.callOnConnection.mock.calls[0][0];
+    expect(payload.args.segment_index).toBe(2);
+    expect(payload.args.task_info.task_type).toBe('record');
+    expect(payload.args.task_info.tags).toContain('recording_full_episode_index:0');
+    ros.emit(payload.id, { values: { success: true } });
+    await request;
+  });
+
+  test.each(['stop_segment', 'finish', 'discard_episode', 'discard_segment'])(
+    '%s always targets manual recording regardless of the inference checkbox', async (command) => {
+      const hook = setup('record');
+      for (const origin of ['manual', 'inference', 'manual']) {
+        act(() => {
+          store.dispatch(setInferenceTaskInfo({ recordInferenceMode: origin !== 'inference' }));
+          store.dispatch(setRecordStatus({ recordingOrigin: origin }));
+        });
+        ros.callOnConnection.mockClear();
+        const request = hook.current.sendRecordCommand(command, { fullEpisodeIndex: 0 });
+        await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+        const payload = ros.callOnConnection.mock.calls[0][0];
+        expect(payload.args.task_info.tags).toContain('recording_origin:manual');
+        expect(payload.args.task_info.record_inference_mode).toBe(false);
+        expect(payload.args.task_info.tags).toContain('recording_full_episode_index:0');
+        ros.emit(payload.id, { values: { success: true } });
+        await request;
+      }
+    },
+  );
 
   test('accepts a response from the original live connection', async () => {
     const hook = setup();
@@ -47,15 +129,79 @@ describe('pose command connection lifetime', () => {
     expect(ros.listenerCount('close')).toBe(0);
   });
 
-  test('folder command uses the existing TaskInfo field with command 26', async () => {
+  test.each(['finish', 'finish_episode', 'discard_episode', 'cancel_segment'])(
+    '%s ignores a stale inference session snapshot and targets manual settings', async (command) => {
+      const hook = setup('record');
+      act(() => {
+        store.dispatch(setRecordTaskInfo({ taskNum: '42', taskName: 'manual', subtaskInstruction: ['pick', 'place'] }));
+        store.dispatch(setRecordStatus({ recordingOrigin: 'inference', taskInfo: {
+          taskNum: '43', taskName: 'inference-task', taskInstruction: ['main instruction'],
+          subtaskInstruction: [], recordInferenceMode: true,
+        } }));
+      });
+      const request = hook.current.sendRecordCommand(command, { fullEpisodeIndex: 7 });
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info).toMatchObject({
+        task_num: '42', task_name: 'manual',
+        subtask_instruction: ['pick', 'place'], record_inference_mode: false,
+      });
+      expect(payload.args.task_info.tags).toContain('recording_origin:manual');
+      ros.emit(payload.id, { values: { success: true } });
+      await request;
+      expect(store.getState().tasks.recordTaskInfo.taskName).toBe('manual');
+    },
+  );
+
+  test('review sends an identity-checked delete instead of the bulk delete mode', async () => {
     const hook = setup();
-    const request = hook.current.sendRecordCommand('set_inference_record_folder', { recordingSessionId: 'existing' });
+    const request = hook.current.sendEditDatasetCommand('delete_reviewed', {
+      deleteTaskDir: '/task', deleteEpisodeNums: [1], expectedEpisodeRevision: 'reviewed-revision',
+    });
     await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
     const payload = ros.callOnConnection.mock.calls[0][0];
-    expect(payload.args.command).toBe(26);
-    expect(payload.args.task_info.task_num).toBe('existing');
+    expect(payload.args).toMatchObject({
+      mode: 2, delete_task_dir: '/task', delete_episode_num: [1],
+      expected_episode_revision: 'reviewed-revision', delete_compact: true,
+    });
     ros.emit(payload.id, { values: { success: true } });
-    await expect(request).resolves.toEqual(expect.objectContaining({ success: true }));
+    await request;
+  });
+
+  test.each(['set_task_info', 'prepare_session', 'start_record', 'start_segment'])(
+    '%s disables the removed license option even with legacy settings', async (command) => {
+      const hook = setup('record');
+      act(() => store.dispatch(setRecordTaskInfo({ includeRobotisLicense: true })));
+      const request = hook.current.sendRecordCommand(command);
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info.include_robotis_license).toBe(false);
+      ros.emit(payload.id, { values: { success: true } });
+      await request;
+    },
+  );
+
+  test.each(['start_record', 'start_segment', 'stop_segment', 'cancel_segment', 'finish_episode', 'discard_episode'])(
+    '%s always sends Record configuration from an inference controller', async (command) => {
+      const hook = setup('inference');
+      act(() => {
+        store.dispatch(setRecordTaskInfo({ taskNum: '42', taskName: 'record-task' }));
+        store.dispatch(setInferenceTaskInfo({ policyPath: '/models/other' }));
+      });
+      const request = hook.current.sendRecordCommand(command);
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info).toMatchObject({ task_type: 'record', task_num: '42', task_name: 'record-task', policy_path: '' });
+      ros.emit(payload.id, { values: { success: true } });
+      await request;
+    },
+  );
+
+  test('obsolete inference folder selection is not a UI command', async () => {
+    const hook = setup();
+    await expect(hook.current.sendRecordCommand('set_inference_record_folder'))
+      .rejects.toThrow('Unknown command');
+    expect(ros.callOnConnection).not.toHaveBeenCalled();
   });
 
   test.each([2, 4])('sends duration for pose command %i', async (command) => {
@@ -135,7 +281,6 @@ describe('getRecordCommandServiceTimeoutMs', () => {
   test('does not time out recording save commands', () => {
     expect(getRecordCommandServiceTimeoutMs('stop_segment')).toBe(0);
     expect(getRecordCommandServiceTimeoutMs('finish_episode')).toBe(0);
-    expect(getRecordCommandServiceTimeoutMs('stop_inference_record')).toBe(0);
   });
 
   test('keeps shorter defaults for non-save commands', () => {
@@ -156,6 +301,7 @@ describe('transformReplayDataResult', () => {
       {
         success: true,
         robot_type: 'ffw_sh5_rev1',
+        episode_revision: 'abc-123',
         urdf_path: '/workspace/robot_configs/urdf/ffw_sh5_follower.urdf',
         end_effector_links: ['tool0'],
       },
@@ -163,6 +309,7 @@ describe('transformReplayDataResult', () => {
     );
 
     expect(result.robot_type).toBe('ffw_sh5_rev1');
+    expect(result.episode_revision).toBe('abc-123');
     expect(result.urdf_path).toBe(
       '/workspace/robot_configs/urdf/ffw_sh5_follower.urdf'
     );

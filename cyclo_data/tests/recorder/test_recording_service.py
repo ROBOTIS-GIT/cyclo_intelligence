@@ -71,6 +71,8 @@ class _RecordingCommand:
         DISCARD_EPISODE = 14
         SET_TASK_INFO = 15
         CANCEL_SEGMENT = 16
+        GET_RESULT = 17
+        SELECT_SESSION = 18
 
 
 class _Dummy:
@@ -82,6 +84,7 @@ class _EditDataset:
     class Request:
         MERGE = 0
         DELETE = 1
+        DELETE_REVIEWED = 2
 
 
 _stub_module(
@@ -95,7 +98,6 @@ _stub_module("cyclo_data.recorder.rosbag_control", RosbagControl=_Dummy)
 _stub_module("cyclo_data.recorder.transcoder", TranscodeWorker=_Dummy)
 _stub_module("cyclo_data.recorder.video_recorder", VideoRecorder=_Dummy)
 _stub_module("huggingface_hub", HfApi=_Dummy)
-_stub_module("cyclo_data.converter.orchestrator", DataConverter=_Dummy)
 _stub_module(
     "cyclo_data.hub.progress_tracker",
     HuggingFaceLogCapture=_Dummy,
@@ -137,6 +139,20 @@ def test_discard_episode_segment_index_encodes_full_episode_index_plus_one():
     assert RecordingService._extract_full_episode_index(_request(8)) == 7
 
 
+def test_stale_discard_for_another_episode_cannot_cancel_active_recording():
+    service, _ = _service_with_logger()
+    service._finish_episode_in_progress = lambda: False
+    manager = service._data_manager = Mock()
+    manager.is_recording.return_value = True
+    manager.get_current_full_episode_index.return_value = 3
+    service._do_discard = Mock()
+    result = service._do_discard_episode(_request(3), SimpleNamespace())
+    assert not result.success and 'request targeted 2' in result.message
+    service._do_discard.assert_not_called()
+    manager.discard_full_episode.assert_not_called()
+    manager.discard_current_full_episode.assert_not_called()
+
+
 def test_discard_episode_accepts_transitional_explicit_target_fields():
     req = _request(0, has_full_episode_index=True, full_episode_index=7)
     assert RecordingService._extract_full_episode_index(req) == 7
@@ -169,9 +185,117 @@ def _service_with_logger():
     logger = _Logger()
     service = RecordingService.__new__(RecordingService)
     service._command_lock = RLock()
+    from cyclo_data.services.command_receipts import CommandReceipts
+    service._receipts = CommandReceipts()
     service._shutting_down = False
+    service._finish_episode_lock = RLock()
+    service._finish_episode_thread = None
+    service._robot_type = 'ffw_sg2_rev1'
     service._node = SimpleNamespace(get_logger=lambda: logger)
     return service, logger
+
+
+@pytest.mark.parametrize('iteration', range(20))
+def test_receipt_query_and_duplicate_are_nonblocking_during_save(iteration):
+    from uuid import uuid4
+    service, _ = _service_with_logger()
+    entered, release = Event(), Event()
+    req = _request(command=_RecordingCommand.Request.STOP_SEGMENT)
+    req.request_id = str(uuid4())
+
+    def slow(request, response):
+        entered.set()
+        assert release.wait(2)
+        response.success, response.message = True, 'saved once'
+        return response
+
+    service._dispatch = Mock(side_effect=slow)
+    query = SimpleNamespace(command=_RecordingCommand.Request.GET_RESULT, request_id=req.request_id)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(service._callback, req, SimpleNamespace())
+        try:
+            assert entered.wait(1)
+            assert pool.submit(service._callback, query, SimpleNamespace()).result(.5).command_state == 'running'
+            assert pool.submit(service._callback, req, SimpleNamespace()).result(.5).command_state == 'running'
+        finally:
+            release.set()
+        assert pending.result(1).success
+    assert service._callback(query, SimpleNamespace()).message == 'saved once'
+    assert service._callback(req, SimpleNamespace()).success
+    service._dispatch.assert_called_once()
+
+
+@pytest.mark.parametrize('robot_type,topics', [
+    ('ffw_sg2_rev2', ['/joint_states', '/action']),
+    ('ffw_sg2_rev1', ['/joint_states', '/new_action']),
+    ('', ['/joint_states']),
+])
+def test_active_recording_rejects_refresh_changes_before_any_io(robot_type, topics):
+    service, _ = _service_with_logger()
+    service._session_lock = RLock()
+    service._data_manager = SimpleNamespace(is_recording=lambda: True)
+    service._robot_type = 'ffw_sg2_rev1'
+    service._last_prepared_topics = ('/action', '/joint_states')
+    service._rosbag = Mock()
+    service._ensure_video_pipeline = Mock()
+    request = _request(command=_RecordingCommand.Request.REFRESH_TOPICS,
+                       robot_type=robot_type, topics=topics)
+    request.task_info.task_num = 'active'
+
+    result = service._callback(request, SimpleNamespace(success=True, message=''))
+
+    assert not result.success
+    assert 'recording' in result.message.lower()
+    assert service._robot_type == 'ffw_sg2_rev1'
+    assert service._last_prepared_topics == ('/action', '/joint_states')
+    assert service._rosbag.mock_calls == []
+    service._ensure_video_pipeline.assert_not_called()
+
+
+@pytest.mark.parametrize('robot_type', ['ffw_sg2_rev1', ''])
+def test_active_recording_identical_refresh_is_noop_even_without_video(robot_type):
+    service, _ = _service_with_logger()
+    service._session_lock = RLock()
+    service._data_manager = SimpleNamespace(is_recording=lambda: True)
+    service._robot_type = 'ffw_sg2_rev1'
+    service._last_prepared_topics = ('/action', '/joint_states')
+    service._rosbag = Mock()
+    service._rosbag.is_available.return_value = False
+    service._ensure_video_pipeline = Mock()
+    request = _request(command=_RecordingCommand.Request.REFRESH_TOPICS,
+                       robot_type=robot_type, topics=['/joint_states', '/action'])
+    request.task_info.task_num = 'active'
+
+    result = service._callback(request, SimpleNamespace(success=False, message=''))
+
+    assert result.success, result.message
+    assert service._robot_type == 'ffw_sg2_rev1'
+    assert service._rosbag.mock_calls == []
+    service._ensure_video_pipeline.assert_not_called()
+
+
+@pytest.mark.parametrize('command', [
+    _RecordingCommand.Request.SET_TASK_INFO, _RecordingCommand.Request.START,
+])
+def test_active_recording_rejects_robot_change_without_relabeling(command):
+    service, _ = _service_with_logger()
+    service._session_lock = RLock()
+    manager = SimpleNamespace(is_recording=lambda: True)
+    service._data_manager = manager
+    service._robot_type = 'ffw_sg2_rev1'
+    service._rosbag = Mock()
+    service._finish_episode_in_progress = lambda: False
+    service._publish_umbrella_status = Mock()
+    request = _request(command=command, robot_type='ffw_sg2_rev2')
+    request.task_info.task_num = 'active'
+
+    result = service._callback(request, SimpleNamespace(success=True, message=''))
+
+    assert not result.success
+    assert 'robot' in result.message.lower()
+    assert service._data_manager is manager
+    assert service._robot_type == 'ffw_sg2_rev1'
+    service._rosbag.start_rosbag.assert_not_called()
 
 
 def test_shutdown_stops_native_writer_before_closing_local_writers_without_saving():
@@ -280,13 +404,12 @@ def test_inference_discard_filesystem_failure_keeps_active_then_retries(tmp_path
     (segment / 'partial.mcap').write_bytes(b'data')
     service._data_manager = SimpleNamespace(
         _task_info=SimpleNamespace(task_type='inference'),
-        get_save_rosbag_path=lambda: str(segment),
-        get_current_full_episode_index=lambda: 4,
-        _full_episode_dir=lambda index: tmp_path / str(index),
+        active_discard_path=lambda: episode,
         discard_recording=Mock(),
     )
     service._rosbag = SimpleNamespace(stop_and_delete_rosbag=Mock(), publish_action_event=Mock())
-    service._stop_episode_writers = Mock()
+    service._video_recorder = Mock()
+    service._camera_info = Mock()
     service._publish_umbrella_status = Mock()
     original = shutil.rmtree
     monkeypatch.setattr(shutil, 'rmtree', Mock(side_effect=PermissionError('denied')))
@@ -294,12 +417,91 @@ def test_inference_discard_filesystem_failure_keeps_active_then_retries(tmp_path
     with pytest.raises(PermissionError):
         service._do_discard(SimpleNamespace(), response, reset_subtask_index=False, event='cancel')
     service._data_manager.discard_recording.assert_not_called()
+    service._camera_info.discard_episode.assert_called_once()
     monkeypatch.setattr(shutil, 'rmtree', original)
     service._do_discard(SimpleNamespace(), response, reset_subtask_index=False, event='cancel')
     assert response.success
     assert not episode.exists()
     service._rosbag.stop_and_delete_rosbag.assert_called_once()
-    service._stop_episode_writers.assert_called_once()
+    service._video_recorder.stop_episode.assert_called_once()
+    service._camera_info.stop_episode.assert_not_called()
+    service._camera_info.discard_episode.assert_called_once()
+
+
+def test_inference_discard_rosbag_error_leaves_snapshot_attached(tmp_path):
+    service, _ = _service_with_logger()
+    segment = tmp_path / "0/segments/0"
+    segment.mkdir(parents=True)
+    service._data_manager = Mock()
+    service._data_manager._task_info.task_type = 'inference'
+    service._data_manager.active_discard_path.return_value = segment
+    service._video_recorder = Mock()
+    service._rosbag = Mock()
+    service._rosbag.stop_and_delete_rosbag.side_effect = RuntimeError("delete rejected")
+    service._camera_info = Mock()
+    with pytest.raises(RuntimeError, match="delete rejected"):
+        service._do_discard(SimpleNamespace(), SimpleNamespace(), event='cancel')
+    assert segment.exists()
+    service._camera_info.discard_episode.assert_not_called()
+    service._camera_info.stop_episode.assert_not_called()
+    service._data_manager.discard_recording.assert_not_called()
+
+
+@pytest.mark.parametrize("whole_episode", [False, True])
+def test_active_discard_drains_writers_but_does_not_persist_calibration(tmp_path, whole_episode):
+    service, _ = _service_with_logger()
+    events = []
+    segment = tmp_path / "0/segments/0"
+    segment.mkdir(parents=True)
+    service._data_manager = Mock()
+    service._data_manager._task_info.task_type = 'record'
+    service._data_manager.active_discard_path.return_value = segment
+    service._data_manager.get_current_full_episode_index.return_value = 0
+    service._data_manager.discard_full_episode.return_value = 1
+    service._data_manager._segmented_storage_mode = True
+    service._data_manager.get_current_subtask_index.return_value = 0
+    service._finish_episode_in_progress = lambda: False
+    service._publish_umbrella_status = Mock()
+    service._video_recorder = Mock()
+    service._video_recorder.stop_episode.side_effect = lambda: events.append('drain')
+    service._rosbag = Mock()
+    service._rosbag.stop_and_delete_rosbag.side_effect = lambda: events.append('bag delete')
+    service._camera_info = Mock()
+    service._camera_info.discard_episode.side_effect = lambda: events.append('detach')
+    service._last_camera_info_files = {'head': 'previous.yaml'}
+    response = SimpleNamespace(success=False)
+    if whole_episode:
+        service._do_discard_episode(_request(1), response)
+        service._data_manager.discard_full_episode.assert_called_once_with(0)
+    else:
+        service._do_cancel(_request(0, command=_RecordingCommand.Request.CANCEL_SEGMENT), response)
+        service._data_manager.discard_full_episode.assert_not_called()
+    assert response.success and not segment.exists()
+    assert events == ['drain', 'bag delete', 'detach']
+    assert service._last_camera_info_files == {}
+    service._camera_info.stop_episode.assert_not_called()
+
+
+def test_discard_missing_active_path_touches_neither_writers_nor_bag(tmp_path, monkeypatch):
+    from cyclo_data.recorder.session_manager import DataManager
+
+    monkeypatch.chdir(tmp_path)
+    sentinel = tmp_path / 'unrelated.mcap'
+    sentinel.write_bytes(b'keep')
+    service, _ = _service_with_logger()
+    manager = DataManager.__new__(DataManager)
+    manager.get_save_rosbag_path = lambda: None
+    service._data_manager = manager
+    service._stop_video_writer = Mock()
+    service._discard_camera_snapshot = Mock()
+    service._rosbag = Mock()
+    response = SimpleNamespace(success=True, message='')
+    service._do_discard(SimpleNamespace(), response, event='cancel')
+    assert not response.success and 'No active recording directory' in response.message
+    service._stop_video_writer.assert_not_called()
+    service._discard_camera_snapshot.assert_not_called()
+    assert not service._rosbag.mock_calls
+    assert sentinel.read_bytes() == b'keep'
 
 
 def test_inference_metadata_failure_keeps_original_video_statistics(tmp_path):
@@ -335,7 +537,10 @@ def test_ensure_data_manager_reuses_same_task_without_candidate_scan(
     updates = []
     existing = SimpleNamespace(
         _save_repo_name="Task_42_pick_MCAP",
+        _task_info=SimpleNamespace(record_inference_mode=False),
         is_recording=lambda: False,
+        get_status=lambda: 'idle',
+        saved_subtask_indices_for_full_episode=lambda: set(),
         update_task_info=lambda task_info: updates.append(task_info),
     )
     service._data_manager = existing
@@ -606,7 +811,7 @@ def test_start_segment_rolls_back_rosbag_when_writer_start_fails(tmp_path):
     service._ensure_video_pipeline = lambda robot_type: None
     service._last_prepared_topics = ()
     service._video_recorder = FailingVideoRecorder()
-    service._camera_info = None
+    service._camera_info = Mock()
     service._publish_umbrella_status = lambda *args, **kwargs: None
 
     def start_rosbag(rosbag_uri):
@@ -637,6 +842,8 @@ def test_start_segment_rolls_back_rosbag_when_writer_start_fails(tmp_path):
         ("stop_delete", None),
     ]
     assert stopped_writers == [True]
+    service._camera_info.discard_episode.assert_called_once()
+    service._camera_info.stop_episode.assert_not_called()
     assert started == []
     assert not episode_dir.exists()
     assert logger.errors == [response.message]
@@ -778,6 +985,32 @@ def _episode_edit_services(tmp_path, monkeypatch, *, segments=1):
         delete_compact=True,
     )
     return edit, recording, dm, request, published
+
+
+def test_review_delete_after_renumber_preserves_replacement(tmp_path, monkeypatch):
+    from cyclo_data.reader.metadata_manager import episode_revision
+
+    edit, _, _, request, _ = _episode_edit_services(tmp_path, monkeypatch)
+    path = Path(request.delete_task_dir) / '1'
+    successor = path.with_name('2').stat().st_ino
+    request.mode = _EditDataset.Request.DELETE_REVIEWED
+    request.delete_episode_num = [1]
+    request.expected_episode_revision = episode_revision(path)
+    assert edit._callback(request, SimpleNamespace()).success
+    assert path.stat().st_ino == successor
+    stale = edit._callback(request, SimpleNamespace())
+    assert not stale.success and 'Reload the task' in stale.message
+    assert path.stat().st_ino == successor
+
+
+@pytest.mark.parametrize('indices,revision', [([0], ''), ([0, 1], 'token'), ([], 'token')])
+def test_review_delete_rejects_missing_or_ambiguous_selection(tmp_path, monkeypatch, indices, revision):
+    edit, _, _, request, _ = _episode_edit_services(tmp_path, monkeypatch)
+    request.mode = _EditDataset.Request.DELETE_REVIEWED
+    request.delete_episode_num = indices
+    request.expected_episode_revision = revision
+    assert not edit._callback(request, SimpleNamespace()).success
+    assert all((Path(request.delete_task_dir) / str(i)).is_dir() for i in range(6))
 
 
 @pytest.mark.parametrize("segments", [0, 1, 2])
@@ -988,6 +1221,77 @@ def test_delete_resolves_alias_of_selected_task(tmp_path, monkeypatch):
 
     assert edit._callback(request, SimpleNamespace()).success
     assert published[-1].current_episode_number == 1
+
+
+@pytest.mark.parametrize('fail_commit', [False, True])
+def test_final_save_does_not_need_another_browser_request(tmp_path, monkeypatch, fail_commit):
+    from uuid import uuid4
+    from cyclo_data.recorder import session_manager
+
+    _, service, dm, _, _ = _episode_edit_services(tmp_path, monkeypatch)
+    dm._task_info = SimpleNamespace(task_type='record', task_num='1', task_name='demo')
+    dm.start_recording()
+    segment = Path(dm.get_save_rosbag_path())
+    segment.mkdir(parents=True)
+    (segment / 'bag.mcap').write_bytes(b'recorded payload')
+    (segment / 'metadata.yaml').write_text('rosbag2_bagfile_information: {}')
+    def save_metadata(**kwargs):
+        (segment / 'episode_info.json').write_text(json.dumps({
+            'recording_mode': 'single_segment', 'episode_index': 6,
+            'full_episode_index': 6, 'subtask_index': 0, 'subtask_total': 1,
+        }))
+    dm.save_robotis_metadata = save_metadata
+    service._rosbag = Mock()
+    service._video_recorder = service._camera_info = None
+    service._last_camera_rotations = service._last_image_topics = service._last_camera_info_topics = {}
+    service._finish_episode_lock = RLock()
+    service._finish_episode_thread = None
+    terminal = Event()
+    service._publish_umbrella_status = lambda status, *a, **kw: (
+        terminal.set() if status in (_DataOperationStatus.COMPLETED, _DataOperationStatus.FAILED) else None)
+    req = _request(command=_RecordingCommand.Request.FINISH, robot_type='test', request_id=str(uuid4()))
+    req.task_info = SimpleNamespace(**vars(dm._task_info), tags=['recording_full_episode_index:6'])
+    write = session_manager._atomic_write_json
+    if fail_commit:
+        monkeypatch.setattr(session_manager, '_atomic_write_json', Mock(side_effect=OSError('disk full')))
+
+    service._callback(req, SimpleNamespace())  # Browser drops the reply.
+    assert terminal.wait(3)
+    receipt = service._callback(req, SimpleNamespace())
+    assert receipt.success
+    if fail_commit:
+        assert receipt.archive_state == 'failed'
+        assert (segment / 'episode_info.json').exists()
+        dm.refresh_episode_position()
+        status = dm.get_current_record_status()
+        assert (status.current_episode_number, status.saved_subtask_indices) == (6, [0])
+        thread = service._finish_episode_thread
+        if thread:
+            thread.join(3)
+        monkeypatch.setattr(session_manager, '_atomic_write_json', write)
+        req.command, req.request_id = _RecordingCommand.Request.FINISH_EPISODE, str(uuid4())
+        terminal.clear()
+        assert service._callback(req, SimpleNamespace()).success
+        assert terminal.wait(3)
+    assert service._callback(req, SimpleNamespace()).archive_state == 'completed'
+    assert (segment.parents[1] / '6_0.mcap').read_bytes() == b'recorded payload'
+    assert json.loads((segment.parents[1] / 'episode_info.json').read_text())['episode_index'] == 6
+    assert dm.get_current_full_episode_index() == 7
+    service._rosbag.stop_rosbag.assert_called_once()
+
+
+@pytest.mark.parametrize('target,task,slot,total', [('5', '1', 0, 1), ('6', 'old', 0, 1),
+                                                   ('6', '1', 1, 1), ('6', '1', 0, 2)])
+def test_wrong_final_save_cannot_stop_writers(tmp_path, monkeypatch, target, task, slot, total):
+    _, service, dm, _, _ = _episode_edit_services(tmp_path, monkeypatch, segments=total)
+    dm._task_info = SimpleNamespace(task_type='record', task_num='1', task_name='demo')
+    dm.start_recording()
+    service._rosbag = Mock()
+    req = _request(slot, [f'recording_full_episode_index:{target}'])
+    req.task_info.task_num, req.task_info.task_name = task, 'demo'
+    assert not service._do_stop_and_save(req, SimpleNamespace(), 'FINISH', 'finish').success
+    assert dm.is_recording()
+    service._rosbag.stop_rosbag.assert_not_called()
 
 
 def test_delete_does_not_starve_recording_command_response(tmp_path, monkeypatch):

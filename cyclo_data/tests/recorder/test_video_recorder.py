@@ -177,6 +177,149 @@ def test_queue_max_default_env_override_and_invalid(monkeypatch):
     assert _resolve_queue_max() == _DEFAULT_QUEUE_MAX
 
 
+def _shared_camera_recorders():
+    from cyclo_data.recorder.camera_source import CameraSource
+    from unittest.mock import Mock
+    node = Mock()
+    node.get_clock.return_value.now.return_value.nanoseconds = 1000
+    source = CameraSource(node)
+    recorders, streams = [], []
+    for _ in range(2):
+        stream = _CameraStream(name='camera', topic='/camera', queue=Queue())
+        recorder, _ = _recorder_with_stream(stream)
+        recorder._recording_started_monotonic_ns = 0
+        recorder._camera_source = source
+        stream.subscription = source.subscribe('/camera', lambda frame, r=recorder, s=stream:
+            r._on_frame(s, frame.message, shared_frame=frame), object())
+        recorders.append(recorder)
+        streams.append(stream)
+    return node, source, recorders, streams
+
+
+def test_shared_camera_copies_once_and_releases_only_last_subscription():
+    node, source, recorders, streams = _shared_camera_recorders()
+    copies = []
+    class Payload:
+        def __bytes__(self):
+            copies.append(1)
+            return b'\xff\xd8jpeg'
+    message = types.SimpleNamespace(header=types.SimpleNamespace(
+        stamp=types.SimpleNamespace(sec=0, nanosec=100)), data=Payload())
+    callback = node.create_subscription.call_args.args[2]
+    for recorder in recorders:
+        recorder._recording_active.clear()
+    callback(message)
+    assert not copies
+    for recorder in recorders:
+        recorder._recording_active.set()
+    callback(message)
+    assert len(copies) == 1
+    first, second = [stream.queue.get_nowait() for stream in streams]
+    assert first[0] is second[0]
+    assert first[1:3] == second[1:3]
+    node.create_subscription.assert_called_once()
+    recorders[0]._recording_active.clear()
+    recorders[0]._teardown_subscriptions()
+    node.destroy_subscription.assert_not_called()
+    callback(message)
+    assert streams[0].queue.empty()
+    assert streams[1].queue.qsize() == 1
+    recorders[1]._recording_active.clear()
+    recorders[1]._teardown_subscriptions()
+    node.destroy_subscription.assert_called_once()
+    assert not source._topics
+
+
+def test_shared_frame_before_new_episode_is_not_admitted():
+    from cyclo_data.recorder.camera_source import CameraFrame
+    _, _, recorders, streams = _shared_camera_recorders()
+    message = types.SimpleNamespace(header=types.SimpleNamespace(
+        stamp=types.SimpleNamespace(sec=0, nanosec=100)), data=b'\xff\xd8jpeg')
+    frame = CameraFrame(message, 1000, 10)
+    recorders[0]._recording_started_monotonic_ns = 20
+    for recorder, stream in zip(recorders, streams):
+        recorder._on_frame(stream, message, shared_frame=frame)
+    assert streams[0].queue.empty()
+    assert streams[1].queue.qsize() == 1
+    # A removed stream must not write into its old, closed queue either.
+    recorders[1]._streams.clear()
+    recorders[1]._on_frame(streams[1], message, shared_frame=frame)
+    assert streams[1].queue.qsize() == 1
+
+
+def test_shared_camera_surfaces_consumer_error_after_delivering_to_peer():
+    node, source, _, streams = _shared_camera_recorders()
+    entry = source._topics['/camera']
+    token = streams[0].subscription[1]
+    def fail(_):
+        raise RuntimeError('consumer failed')
+    entry['callbacks'][token] = fail
+    message = types.SimpleNamespace(header=types.SimpleNamespace(
+        stamp=types.SimpleNamespace(sec=0, nanosec=100)), data=b'\xff\xd8jpeg')
+    with pytest.raises(RuntimeError, match='consumer failed'):
+        node.create_subscription.call_args.args[2](message)
+    assert streams[1].queue.qsize() == 1
+
+
+def test_concurrent_camera_callbacks_preserve_common_delivery_order():
+    from cyclo_data.recorder.camera_source import CameraSource
+    from unittest.mock import Mock
+    from concurrent.futures import ThreadPoolExecutor
+    node = Mock()
+    source = CameraSource(node)
+    seen = [[], []]
+    entered, release = threading.Event(), threading.Event()
+    def first(frame):
+        seen[0].append(frame.message)
+        if frame.message == 1:
+            entered.set()
+            assert release.wait(2)
+    source.subscribe('/camera', first, object())
+    source.subscribe('/camera', lambda frame: seen[1].append(frame.message), object())
+    callback = node.create_subscription.call_args.args[2]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(callback, 1)
+        assert entered.wait(1)
+        b = pool.submit(callback, 2)
+        release.set()
+        a.result(timeout=2)
+        b.result(timeout=2)
+    assert seen == [[1, 2], [1, 2]]
+
+
+@pytest.mark.parametrize('threads', [1, 4, 8])
+def test_shared_camera_concurrent_burst_has_no_loss_or_duplicate_copy(threads):
+    from concurrent.futures import ThreadPoolExecutor
+    node, _, recorders, streams = _shared_camera_recorders()
+    callback = node.create_subscription.call_args.args[2]
+    copies = []
+
+    class Payload:
+        def __init__(self, index):
+            self.index = index
+
+        def __bytes__(self):
+            copies.append(self.index)
+            return b'\xff\xd8' + self.index.to_bytes(4, 'big')
+
+    def receive(index):
+        callback(types.SimpleNamespace(header=types.SimpleNamespace(
+            stamp=types.SimpleNamespace(sec=0, nanosec=index)), data=Payload(index)))
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        list(pool.map(receive, range(1000)))
+    outputs = [[stream.queue.get_nowait() for _ in range(1000)] for stream in streams]
+    assert all(stream.queue.empty() for stream in streams)
+    assert sorted(copies) == list(range(1000))
+    assert outputs[0] == outputs[1]
+    assert all(first[0] is second[0] for first, second in zip(*outputs))
+    assert sorted(int.from_bytes(item[0][2:], 'big') for item in outputs[0]) == list(range(1000))
+    for recorder in recorders:
+        recorder._recording_active.clear()
+        recorder._teardown_subscriptions()
+    node.destroy_subscription.assert_called_once()
+
+
 def test_ffmpeg_trailer_is_non_decodable_soi_marker():
     assert _JPEG_SENTINEL == _JPEG_SOI
     assert len(_JPEG_SENTINEL) == 2
@@ -322,8 +465,7 @@ def test_stop_episode_returns_before_raw_remux(tmp_path, monkeypatch):
 
 def test_no_drop_callback_enqueues_valid_frame_under_soft_pressure():
     events = []
-    recorder = VideoRecorder.__new__(VideoRecorder)
-    recorder._node = _Node(events)
+    recorder = _bare_recorder(events)
     recorder._recording_active = threading.Event()
     recorder._recording_active.set()
     recorder._callback_cond = threading.Condition()
@@ -438,8 +580,7 @@ def test_timestamp_skew_warnings_are_reported_in_status_and_stats():
 
 def test_invalid_jpeg_is_the_only_callback_drop_path():
     events = []
-    recorder = VideoRecorder.__new__(VideoRecorder)
-    recorder._node = _Node(events)
+    recorder = _bare_recorder(events)
     recorder._recording_active = threading.Event()
     recorder._recording_active.set()
     recorder._callback_cond = threading.Condition()
@@ -491,9 +632,58 @@ def test_video_worker_dispatches_to_raw_queue():
     assert metadata["video_dequeue_ns"] >= metadata["enqueue_done_ns"]
 
 
+@pytest.mark.parametrize("mode", ["off", "summary", "detailed"])
+def test_episode_preserves_frames_and_sidecars_across_diagnostics_modes(tmp_path, mode):
+    stream = _CameraStream(name="cam0", topic="/cam0")
+    recorder, _ = _recorder_with_stream(stream)
+    recorder._recording_active.clear()
+    recorder._diagnostics_mode = mode
+    recorder._diagnostics_enabled = mode == "detailed"
+    clock = threading.local()
+    recorder._now_ns = lambda: getattr(clock, "now", 1_000_000_000)
+    frames = []
+    stamps = []
+    recorder.start_episode(tmp_path)
+    try:
+        for i in range(259):
+            clock.now = 1_000_000_000 + i + 10
+            data = bytearray(_JPEG_SOI + i.to_bytes(2, "big"))
+            if i == 128:
+                data[0] = 0
+            else:
+                frames.append(bytes(data))
+                stamps.append(clock.now - 10)
+            msg = types.SimpleNamespace(data=data, header=types.SimpleNamespace(
+                stamp=types.SimpleNamespace(sec=1, nanosec=i)))
+            recorder._on_frame(stream, msg)
+            data.clear()  # Input ownership ends after the callback.
+    finally:
+        stats = recorder.stop_episode()["cam0"]
+    videos = tmp_path / "videos"
+    assert stats["frames_written"] == stats["frames_metadata_written"] == len(frames)
+    assert stats["frames_received"] == len(frames) + 1
+    assert stats["frames_dropped_invalid"] == 1
+    assert stats["frames_dropped_queue"] == 0
+    assert (videos / "cam0.mjpeg.tmp").read_bytes() == b"".join(frames) + _JPEG_SENTINEL
+    table = pyarrow.parquet.read_table(videos / "cam0_timestamps.parquet")
+    assert table.to_pydict() == {
+        "frame_index": list(range(len(frames))),
+        "header_stamp_ns": stamps,
+        "recv_ns": [t + 10 for t in stamps],
+    }
+    assert (videos / "cam0_recorder_stats.json").exists() == (mode != "off")
+    diagnostics = videos / "cam0_diagnostics.parquet"
+    assert diagnostics.exists() == (mode == "detailed")
+    if mode == "detailed":
+        detail = pyarrow.parquet.read_table(diagnostics)
+        assert detail.schema == video_recorder_module._DIAGNOSTICS_SCHEMA
+        assert detail.select(table.column_names).equals(table)
+
+
 def test_raw_worker_writes_spool_and_enqueues_metadata(tmp_path):
     events = []
     recorder = _bare_recorder(events)
+    recorder._diagnostics_enabled = True
 
     raw_path = tmp_path / "cam0.mjpeg.tmp"
     stream = _CameraStream(name="cam0", topic="/cam0")

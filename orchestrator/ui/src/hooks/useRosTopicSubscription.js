@@ -19,10 +19,12 @@ import toast from 'react-hot-toast';
 import { useDispatch, useSelector } from 'react-redux';
 import ROSLIB from 'roslib';
 import { RecordPhase, InferencePhase } from '../constants/taskPhases';
+import { RECORDING_TOPICS } from '../constants/recordingTopics';
 import {
   receiveServerRecordTaskInfo,
   receiveServerInferenceTaskInfo,
   setRecordStatus,
+  setInferenceRecordingStatus,
   setInferenceStatus,
   setRobotPoseStatus,
   selectRobotType,
@@ -55,6 +57,7 @@ import HFStatus from '../constants/HFStatus';
 import PageType from '../constants/pageType';
 import store from '../store/store';
 import rosConnectionManager from '../utils/rosConnectionManager';
+import { announceRecording } from '../utils/recordingAudio';
 import { useRosServiceCaller } from './useRosServiceCaller';
 import {
   hasRosTaskInfoPayload,
@@ -70,6 +73,8 @@ import {
 
 export function useRosTopicSubscription() {
   const recordingStatusTopicRef = useRef(null);
+  const inferenceRecordingTopicRef = useRef(null);
+  const inferenceRecordingExpiryRef = useRef(null);
   const inferenceStatusTopicRef = useRef(null);
   const poseStatusTopicRef = useRef(null);
   const poseStatusExpiryRef = useRef(null);
@@ -96,55 +101,6 @@ export function useRosTopicSubscription() {
   const robotType = useSelector((state) => state.tasks.robotType);
   const { getRobotInfo } = useRosServiceCaller();
   const [connected, setConnected] = useState(false);
-
-  const preferredVoiceRef = useRef(null);
-
-  useEffect(() => {
-    if (!('speechSynthesis' in window)) return;
-    const pickVoice = () => {
-      const voices = window.speechSynthesis.getVoices();
-      if (voices.length === 0) return;
-      preferredVoiceRef.current = voices.find(v =>
-        v.lang.startsWith('en') && v.name.toLowerCase().includes('female')
-      ) || voices.find(v =>
-        v.lang.startsWith('en') && /samantha|karen|victoria|fiona|moira|tessa/i.test(v.name)
-      ) || voices.find(v =>
-        v.lang.startsWith('en-US') && !v.name.toLowerCase().includes('male')
-      ) || null;
-      if (preferredVoiceRef.current) {
-        console.log('TTS voice selected:', preferredVoiceRef.current.name);
-      }
-    };
-    pickVoice();
-    window.speechSynthesis.addEventListener('voiceschanged', pickVoice);
-    return () => window.speechSynthesis.removeEventListener('voiceschanged', pickVoice);
-  }, []);
-
-  const speakText = useCallback(
-    (text, lang = 'en-US') => {
-      try {
-        if ('speechSynthesis' in window) {
-          window.speechSynthesis.cancel();
-          window.speechSynthesis.resume();
-          const utterance = new SpeechSynthesisUtterance(text);
-          utterance.lang = lang;
-          utterance.rate = 1.1;
-          utterance.pitch = 1.1;
-          utterance.volume = 1.0;
-          if (lang === 'en-US' && preferredVoiceRef.current) {
-            utterance.voice = preferredVoiceRef.current;
-          }
-          window.speechSynthesis.speak(utterance);
-          console.log(`Speech: "${text}"`);
-        } else {
-          console.warn('Speech synthesis not available');
-        }
-      } catch (error) {
-        console.warn('Speech failed:', error);
-      }
-    },
-    []
-  );
 
   const notifyCameraMonitorIssues = useCallback(
     (cameraTopics) => {
@@ -193,11 +149,11 @@ export function useRosTopicSubscription() {
       toast.error(`Camera monitor warning\n${summary}${moreText}`, {
         duration: 9000,
       });
-      speakText('camera warning');
+      announceRecording('cameraWarning');
       previousCameraMonitorIssueKeyRef.current = issueKey;
       lastCameraMonitorAlertAtRef.current = now;
     },
-    [speakText]
+    []
   );
 
   // Helper function to unsubscribe from a topic
@@ -214,6 +170,9 @@ export function useRosTopicSubscription() {
 
     // Unsubscribe from all topics
     unsubscribeFromTopic(recordingStatusTopicRef, 'Recording status');
+    unsubscribeFromTopic(inferenceRecordingTopicRef, 'Inference recording status');
+    clearTimeout(inferenceRecordingExpiryRef.current);
+    dispatch(setInferenceRecordingStatus({ topicReceived: false, running: false }));
     dispatch(setRecordStatus({ topicReceived: false }));
     unsubscribeFromTopic(inferenceStatusTopicRef, 'Inference status');
     unsubscribeFromTopic(poseStatusTopicRef, 'Saved pose status');
@@ -244,7 +203,6 @@ export function useRosTopicSubscription() {
 
   const subscribeToRecordingStatus = useCallback(async () => {
     try {
-      const VOICE_DELAY = 100;
 
       const ros = await rosConnectionManager.getConnection(rosbridgeUrl);
       if (!ros) return;
@@ -255,13 +213,31 @@ export function useRosTopicSubscription() {
       }
 
       setConnected(true);
+      inferenceRecordingTopicRef.current = new ROSLIB.Topic({
+        ros, name: RECORDING_TOPICS.inferenceStatus, messageType: 'interfaces/msg/RecordingStatus',
+      });
+      inferenceRecordingTopicRef.current.subscribe((msg) => {
+        clearTimeout(inferenceRecordingExpiryRef.current);
+        dispatch(setInferenceRecordingStatus({
+          topicReceived: true, recordPhase: msg.record_phase,
+          running: msg.record_phase === RecordPhase.RECORDING,
+          taskNum: msg.task_info?.task_num || '', taskName: msg.task_info?.task_name || '',
+          currentEpisodeNumber: msg.current_episode_number || 0,
+        }));
+        inferenceRecordingExpiryRef.current = setTimeout(() => {
+          dispatch(setInferenceRecordingStatus({ topicReceived: false, running: false }));
+        }, 3000);
+      });
       recordingStatusTopicRef.current = new ROSLIB.Topic({
         ros,
-        name: '/data/recording/status',
+        name: RECORDING_TOPICS.manualStatus,
         messageType: 'interfaces/msg/RecordingStatus',
       });
 
       recordingStatusTopicRef.current.subscribe((msg) => {
+        // Ignore an older backend's globally selected inference session.
+        // It must not change manual controls, announcements, or task settings.
+        if (msg.task_info?.record_inference_mode) return;
         const currentPhase = msg.record_phase;
         const previousPhase = previousRecordPhaseRef.current;
         const cameraTopics = buildCameraMonitorTopics(msg);
@@ -276,10 +252,6 @@ export function useRosTopicSubscription() {
             proceedTime: msg.proceed_time,
           })
         ) {
-          console.log('Recording started - speaking notification');
-          setTimeout(() => {
-            speakText('Recording started');
-          }, VOICE_DELAY);
           toast.success('Recording started!');
         }
         if (!monitorOnlyMessage) {
@@ -316,11 +288,17 @@ export function useRosTopicSubscription() {
           }
         }
 
+        const uiTaskInfo = hasRosTaskInfoPayload(msg.task_info)
+          ? rosTaskInfoToUiTaskInfo(msg.task_info)
+          : null;
         if (!monitorOnlyMessage) {
           dispatch(
             setRecordStatus({
+              taskNum: msg.task_info?.task_num || '',
               taskName: msg.task_info?.task_name || 'idle',
               taskType: msg.task_info?.task_type || '',
+              recordingOrigin: 'manual',
+              taskInfo: uiTaskInfo,
               running: isRunning,
               recordPhase: currentPhase || 0,
               progress: Math.round(encodingProgress),
@@ -350,9 +328,6 @@ export function useRosTopicSubscription() {
 
         // Keep Record-page task information aligned with the server echo,
         // unless this browser is protecting an in-progress local draft.
-        const uiTaskInfo = hasRosTaskInfoPayload(msg.task_info)
-          ? rosTaskInfoToUiTaskInfo(msg.task_info)
-          : null;
         const currentPage = store.getState().ui.currentPage;
         const currentInferencePhase = store.getState().tasks.inferenceStatus.inferencePhase;
         const shouldApplyTaskInfo = shouldApplyServerTaskInfoToPage({
@@ -361,7 +336,7 @@ export function useRosTopicSubscription() {
           inferencePhase: currentInferencePhase,
           initialTaskInfoSynced: initialTaskInfoSyncRef.current,
         });
-        if (uiTaskInfo && shouldApplyTaskInfo) {
+        if (uiTaskInfo && shouldApplyTaskInfo && !msg.task_info?.record_inference_mode) {
           if (currentPage === PageType.HOME) {
             initialTaskInfoSyncRef.current = true;
           }
@@ -374,7 +349,6 @@ export function useRosTopicSubscription() {
   }, [
     dispatch,
     rosbridgeUrl,
-    speakText,
     notifyCameraMonitorIssues,
   ]);
 
@@ -401,7 +375,7 @@ export function useRosTopicSubscription() {
 
       dataStatusTopicRef.current = new ROSLIB.Topic({
         ros,
-        name: '/data/status',
+        name: RECORDING_TOPICS.manualOperations,
         messageType: 'interfaces/msg/DataOperationStatus',
       });
 
@@ -493,11 +467,20 @@ export function useRosTopicSubscription() {
         // we still need to dispatch setInferenceStatus below so the phase
         // update (e.g. backend resetting LOADING → READY after a failed
         // setup) is reflected in the UI.
-        if (msg.error && msg.error !== previousInferenceErrorRef.current) {
-          console.log('error:', msg.error);
-          toast.error(msg.error);
+        // Paused STATUS shares the error field with handoff guidance. Keep
+        // unknown/legacy failures and actual runtime errors eligible for toasts.
+        const isHandoffGuidance = msg.status_known && msg.runtime_state === 'paused' &&
+          msg.inference_phase === InferencePhase.PAUSED && typeof msg.error === 'string' && (
+            msg.error.startsWith('Waiting for model control: ') ||
+            msg.error === 'Waiting for the previous prediction to finish.' ||
+            (msg.error.startsWith('Control unavailable: ') && msg.error.endsWith('; START required.'))
+          );
+        const toastError = isHandoffGuidance ? '' : (msg.error || '');
+        if (toastError && toastError !== previousInferenceErrorRef.current) {
+          console.log('error:', toastError);
+          toast.error(toastError);
         }
-        previousInferenceErrorRef.current = msg.error || '';
+        previousInferenceErrorRef.current = toastError;
 
         if (msg.robot_type && msg.robot_type.trim() !== '') {
           const tasksState = store.getState().tasks;
@@ -522,7 +505,6 @@ export function useRosTopicSubscription() {
             loadedModelPath: msg.model_path || '',
             loadedPolicyId: msg.policy_id || '',
             observedChunkSize: Number(msg.observed_chunk_size || 0),
-            recordingSessionId: msg.task_info?.task_num || '',
             publishToRobot: Boolean(msg.publish_to_robot),
             sourceId: msg.source_id || '',
             sequence: Number(msg.sequence || 0),
@@ -536,15 +518,6 @@ export function useRosTopicSubscription() {
 
   const subscribeToActionEvent = useCallback(async () => {
     try {
-      const VOICE_DELAY = 100;
-      const ACTION_VOICE_MAP = {
-        start: 'Recording started',
-        finish: 'Recording finished',
-        cancel: 'Cancelled',
-        review_on: 'Previous data needs review',
-        review_off: 'Previous data review cleared',
-      };
-
       const ros = await rosConnectionManager.getConnection(rosbridgeUrl);
       if (!ros) return;
 
@@ -555,7 +528,7 @@ export function useRosTopicSubscription() {
 
       actionEventTopicRef.current = new ROSLIB.Topic({
         ros,
-        name: '/task/action_event',
+        name: RECORDING_TOPICS.manualActionEvent,
         messageType: 'std_msgs/msg/String',
       });
 
@@ -563,19 +536,14 @@ export function useRosTopicSubscription() {
         const action = msg.data;
         console.log('Received action event:', action);
 
-        const voiceText = ACTION_VOICE_MAP[action];
-        if (voiceText) {
-          setTimeout(() => {
-            speakText(voiceText);
-          }, VOICE_DELAY);
-        }
+        announceRecording(action);
       });
 
       console.log('Action event subscription established');
     } catch (error) {
       console.error('Failed to subscribe to action event topic:', error);
     }
-  }, [rosbridgeUrl, speakText]);
+  }, [rosbridgeUrl]);
 
   const subscribeToHeartbeat = useCallback(async () => {
     try {

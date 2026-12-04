@@ -354,7 +354,9 @@ const initialState = {
   // flow on /data/status (DataOperationStatus, OP_CONVERSION) routed
   // through editDatasetSlice.conversionStatus — distinct from this
   // record-session state.
+  inferenceRecordingStatus: { topicReceived: false, running: false, recordPhase: RecordPhase.READY },
   recordStatus: {
+    taskNum: '',
     taskName: 'idle',
     taskType: '',
     running: false,
@@ -386,7 +388,6 @@ const initialState = {
   // Inference-side snapshot from /task/inference_status (orchestrator
   // direct, refreshed by one backend monitor).
   inferenceStatus: {
-    recordingSessionId: '',
     inferencePhase: InferencePhase.READY,
     error: '',
     topicReceived: false,
@@ -454,6 +455,13 @@ const taskSlice = createSlice({
       state.taskInfoSync = { ...syncInitialState };
       state.inferenceTaskInfoSync = { ...inferenceSyncInitialState };
       syncLegacyTaskInfo(state);
+    },
+    setInferenceRecordingStatus: (state, action) => {
+      Object.entries(action.payload).forEach(([key, value]) => {
+        if (state.inferenceRecordingStatus[key] !== value) {
+          state.inferenceRecordingStatus[key] = value;
+        }
+      });
     },
     setRecordStatus: (state, action) => {
       state.recordStatus = { ...state.recordStatus, ...action.payload };
@@ -851,6 +859,7 @@ export const {
   setSharedTaskInstruction,
   resetTaskInfo,
   setRecordStatus,
+  setInferenceRecordingStatus,
   resetRecordStatus,
   setInferenceStatus,
   setRobotPoseStatus,

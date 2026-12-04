@@ -15,7 +15,7 @@
 // Author: Kiwoong Park, Seongwoo Kim
 
 import { useCallback, useRef, useEffect } from 'react';
-import { shallowEqual, useSelector } from 'react-redux';
+import { shallowEqual, useSelector, useStore } from 'react-redux';
 import ROSLIB from 'roslib';
 import PageType from '../constants/pageType';
 import TaskCommand from '../constants/taskCommand';
@@ -45,8 +45,6 @@ const LONG_RECORDING_COMMANDS = new Set([
   'discard_segment',
   'finish_episode',
   'discard_episode',
-  'stop_inference_record',
-  'cancel_inference_record',
 ]);
 
 export function getRecordCommandServiceTimeoutMs(command, options = {}) {
@@ -65,6 +63,7 @@ export function getRecordCommandServiceTimeoutMs(command, options = {}) {
 export function transformReplayDataResult(result = {}, bagPath = '') {
   return {
     success: result.success,
+    episode_revision: result.episode_revision || '',
     message: result.message,
     video_files: result.video_files || [],
     video_topics: result.video_topics || [],
@@ -132,7 +131,8 @@ export function buildPolicySelectionTaskInfo(taskInfo = {}) {
   };
 }
 
-export function useRosServiceCaller() {
+export function useRosServiceCaller(taskContext) {
+  const store = useStore();
   const recordTaskInfo = useSelector(selectRecordTaskInfo, shallowEqual);
   const inferenceTaskInfo = useSelector(selectInferenceTaskInfo, shallowEqual);
   const trainingInfo = useSelector((state) => state.training.trainingInfo);
@@ -257,9 +257,22 @@ export function useRosServiceCaller() {
       // Read latest values from refs at call time so this callback's
       // identity stays stable across taskInfo / page mutations.
       const page = pageRef.current;
-      const taskInfo = page === PageType.INFERENCE
+      const context = taskContext || (page === PageType.INFERENCE ? 'inference'
+        : page === PageType.RECORD ? 'record' : '');
+      // Only settings synchronization and the legacy Clear command need caller context.
+      // Recording belongs to Record settings regardless of the selected workspace tab.
+      const taskType = ['set_task_info', 'finish', 'none'].includes(command)
+        ? context
+        : ['start_inference', 'stop_inference', 'resume_inference', 'update_instruction', 'get_inference_status'].includes(command)
+          ? 'inference'
+          : 'record';
+      const status = store.getState().tasks.recordStatus;
+      const manualSnapshot = status.recordingOrigin !== 'inference' && status.taskInfo;
+      const taskInfo = taskType === 'inference'
         ? inferenceTaskInfoRef.current
-        : recordTaskInfoRef.current;
+        : LONG_RECORDING_COMMANDS.has(command)
+          ? (manualSnapshot || recordTaskInfoRef.current)
+          : recordTaskInfoRef.current;
       try {
         let command_enum;
         switch (command) {
@@ -299,18 +312,6 @@ export function useRosServiceCaller() {
           case 'resume_inference':
             command_enum = TaskCommand.RESUME_INFERENCE;
             break;
-          case 'start_inference_record':
-            command_enum = TaskCommand.START_INFERENCE_RECORD;
-            break;
-          case 'set_inference_record_folder':
-            command_enum = TaskCommand.SET_INFERENCE_RECORD_FOLDER;
-            break;
-          case 'stop_inference_record':
-            command_enum = TaskCommand.STOP_INFERENCE_RECORD;
-            break;
-          case 'cancel_inference_record':
-            command_enum = TaskCommand.CANCEL_INFERENCE_RECORD;
-            break;
           case 'refresh_topics':
             command_enum = TaskCommand.REFRESH_TOPICS;
             break;
@@ -346,14 +347,6 @@ export function useRosServiceCaller() {
             break;
           default:
             throw new Error(`Unknown command: ${command}`);
-        }
-
-        let taskType = '';
-
-        if (page === PageType.RECORD) {
-          taskType = 'record';
-        } else if (page === PageType.INFERENCE) {
-          taskType = 'inference';
         }
 
         // Auto-fill taskName and taskInstruction if empty. Inference-page
@@ -411,16 +404,20 @@ export function useRosServiceCaller() {
         );
         const request = {
           task_info: {
-            task_num: command === 'set_inference_record_folder'
-              ? String(options.recordingSessionId ?? '')
-              : String(taskInfo.taskNum ?? ''),
+            task_num: String(taskInfo.taskNum ?? ''),
             task_name: String(taskName),
             task_type: String(taskType),
             task_instruction: taskInstruction,
             subtask_instruction: subtaskInstruction,
             policy_path: policyPath,
-            record_inference_mode: Boolean(taskInfo.recordInferenceMode),
-            tags: [`inference_mode:${inferenceMode}`],
+            record_inference_mode: taskType === 'inference' && Boolean(taskInfo.recordInferenceMode) &&
+              (!['start_inference', 'resume_inference'].includes(command) || inferenceMode === 'robot'),
+            tags: [
+              `inference_mode:${inferenceMode}`,
+              ...(Number.isInteger(options.fullEpisodeIndex)
+                ? [`recording_full_episode_index:${options.fullEpisodeIndex}`] : []),
+              ...(taskType === 'record' ? ['recording_origin:manual'] : []),
+            ],
             control_hz: Number(taskInfo.controlHz || 100),
             inference_hz: Number(taskInfo.inferenceHz || 15),
             action_steps: Number(taskInfo.actionSteps ?? 0),
@@ -429,7 +426,8 @@ export function useRosServiceCaller() {
                 ? taskInfo.chunkAlignWindowS
                 : 0.3
             ),
-            include_robotis_license: Boolean(taskInfo.includeRobotisLicense),
+            // Keep the ROS field for compatibility; the UI no longer adds a license stamp.
+            include_robotis_license: false,
             service_type: String(taskInfo.serviceType || ''),
             inference_mode: String(inferenceMode),
             action_request_mode: actionRequestMode,
@@ -437,6 +435,10 @@ export function useRosServiceCaller() {
             acceleration_engine_path: accelerationEnginePath,
             ...buildPolicySelectionTaskInfo(taskInfo),
             ...buildInitialPoseSyncTaskInfo(taskInfo),
+            ...(command === 'convert_mp4' && options.conversionSource && {
+              task_name: options.conversionSource,
+              task_instruction: [options.conversionSource],
+            }),
           },
           command: Number(command_enum),
           segment_index: Number(options.segmentIndex || 0),
@@ -444,6 +446,9 @@ export function useRosServiceCaller() {
           // command == CONVERT_MP4). Default to 0 / false so the wire
           // representation is stable for non-conversion commands.
           conversion_fps: Number(options.conversionFps || 0),
+          ...(command === 'convert_mp4' && {
+            conversion_output_name: options.conversionOutputName || '',
+          }),
           convert_v21: Boolean(options.convertV21),
           convert_v30: Boolean(options.convertV30),
           selected_cameras: [],
@@ -475,7 +480,7 @@ export function useRosServiceCaller() {
         throw new Error(`${error.message || error}`);
       }
     },
-    [callService]
+    [callService, store, taskContext]
   );
 
   const sendRobotPoseCommand = useCallback(
@@ -846,8 +851,7 @@ export function useRosServiceCaller() {
   );
 
   const sendEditDatasetCommand = useCallback(
-    async (command) => {
-      const editDatasetInfo = editDatasetInfoRef.current;
+    async (command, editDatasetInfo = editDatasetInfoRef.current) => {
       try {
         console.log('Calling service /data/edit with request:', {
           command: command,
@@ -861,6 +865,9 @@ export function useRosServiceCaller() {
             break;
           case 'delete':
             command_enum = EditDatasetCommand.DELETE;
+            break;
+          case 'delete_reviewed':
+            command_enum = EditDatasetCommand.DELETE_REVIEWED;
             break;
           default:
             throw new Error(`Unknown command: ${command}`);
@@ -888,6 +895,7 @@ export function useRosServiceCaller() {
             merge_move_sources: Boolean(editDatasetInfo.mergeMoveSources),
             delete_task_dir: editDatasetInfo.deleteTaskDir || '',
             delete_episode_num: editDatasetInfo.deleteEpisodeNums || [],
+            expected_episode_revision: editDatasetInfo.expectedEpisodeRevision || '',
             delete_compact:
               editDatasetInfo.deleteCompact === undefined
                 ? true

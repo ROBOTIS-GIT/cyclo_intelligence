@@ -79,17 +79,19 @@ def test_dynamic_inference_command_definition_matches_ros_service() -> None:
     assert dynamic_fields == service_fields
     assert "int32 action_steps" in dynamic_fields
     assert "int32 action_steps -1" in _load_definitions().INFERENCE_COMMAND_REQUEST_DEF
-    assert dynamic_fields[-4:] == [
+    assert dynamic_fields[-6:] == [
         "bool initial_pose_sync",
         "float64 initial_pose_sync_duration_s",
         "string policy_id",
         "string policy_parameters_json",
+        "bool orchestrated_handoff",
+        "string handoff_token",
     ]
     dynamic_response_fields = _field_lines(
         _load_definitions().INFERENCE_COMMAND_RESPONSE_DEF
     )
     assert dynamic_response_fields == _service_response_fields(SERVICE_PATH)
-    assert dynamic_response_fields[-16:] == [
+    assert dynamic_response_fields[-19:] == [
         "string runtime_state",
         "string loaded_model_path",
         "string loaded_policy_id",
@@ -106,6 +108,9 @@ def test_dynamic_inference_command_definition_matches_ros_service() -> None:
         "bool loaded_initial_pose_sync",
         "float64 loaded_initial_pose_sync_duration_s",
         "string runtime_error",
+        "bool orchestrated_handoff",
+        "string handoff_token",
+        "bool handoff_ready",
     ]
 
 

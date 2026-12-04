@@ -20,6 +20,7 @@
 const EditDatasetCommand = {
   MERGE: 0,
   DELETE: 1,
+  DELETE_REVIEWED: 2,
 };
 
 export default EditDatasetCommand;

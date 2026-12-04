@@ -21,7 +21,6 @@ jest.mock('../hooks/useRosServiceCaller', () => ({
 }));
 
 jest.mock('./InferenceModelSelector', () => () => <div />);
-jest.mock('./InferenceTryResults', () => () => <section aria-label="Try Results" />);
 jest.mock('./PolicyBackendControl', () => () => <div />);
 jest.mock('./TrtEngineControl', () => () => <div />);
 jest.mock('./FileBrowserModal', () => () => null);
@@ -81,6 +80,35 @@ const renderPanel = ({
 };
 
 describe('InferencePanel initial pose sync settings', () => {
+  test('Record defaults off below Slow Start with a separator and can be enabled', () => {
+    const { store } = renderPanel({ inferenceMode: 'robot' });
+    const record = screen.getByRole('checkbox', { name: 'Record' });
+    expect(record).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Slow Start' }).compareDocumentPosition(record))
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(record.parentElement.previousElementSibling.tagName).toBe('HR');
+    expect(screen.getByText('Record').parentElement).toHaveClass('w-28');
+    expect(screen.getByLabelText('About recording during inference').parentElement)
+      .toHaveAttribute('title', expect.stringContaining('Record a separate episode from inference Start to Stop'));
+    fireEvent.click(record);
+    expect(record).toBeChecked();
+    expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(true);
+    fireEvent.click(record);
+    expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(false);
+  });
+  test.each([InferencePhase.LOADING, InferencePhase.INFERENCING, InferencePhase.SYNCING])(
+    'Record cannot change during active phase %s', (inferencePhase) => {
+      renderPanel({ inferencePhase, inferenceMode: 'robot' });
+      expect(screen.getByRole('checkbox', { name: 'Record' })).toBeDisabled();
+    });
+  test('deploy labels wrap and action requests use a full-width mobile row', () => {
+    renderPanel({ inferenceMode: 'robot' });
+    for (const label of ['3D Sim Deploy', 'Real Robot Deploy']) {
+      expect(screen.getByText(label)).toHaveClass('whitespace-normal');
+      expect(screen.getByText(label)).not.toHaveClass('truncate');
+    }
+    expect(screen.getByRole('group', { name: 'Action requests' })).toHaveClass('flex-col', 'sm:flex-row');
+  });
   test('model-owned queues display All and reject count edits', () => {
     const { store } = renderPanel({ policyId: 'lerobot:diffusion' });
     const input = screen.getByRole('spinbutton', { name: 'Action Steps' });
@@ -199,7 +227,7 @@ describe('InferencePanel initial pose sync settings', () => {
     }
   );
 
-  test('groups model settings, execution settings, saved pose, and recording tools in order', () => {
+  test('groups model settings, execution settings, saved pose, and automatic recording', () => {
     renderPanel({ inferenceMode: 'robot', policyId: 'lerobot:groot' });
     const separators = screen.getAllByRole('separator');
     expect(separators).toHaveLength(3);
@@ -215,18 +243,20 @@ describe('InferencePanel initial pose sync settings', () => {
       separators[1],
       screen.getByRole('region', { name: 'Saved Initial Pose' }),
       separators[2],
-      screen.getByRole('group', { name: 'Inference recording' }),
-      screen.getByRole('region', { name: 'Try Results' }),
+      screen.getByRole('checkbox', { name: 'Record' }),
     ];
     ordered.slice(1).forEach((element, index) => {
       expect(ordered[index].compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)
         .toBeTruthy();
     });
+    expect(screen.queryByRole('group', { name: 'Inference recording' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Try Results' })).not.toBeInTheDocument();
   });
 
   test('does not leave separators for hidden robot-only tools in simulation', () => {
     renderPanel({ inferenceMode: 'simulation' });
     expect(screen.getAllByRole('separator')).toHaveLength(1);
+    expect(screen.queryByRole('checkbox', { name: 'Record' })).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Saved Initial Pose' })).not.toBeInTheDocument();
   });
 
@@ -274,12 +304,14 @@ describe('InferencePanel initial pose sync settings', () => {
   test('allows initial pose sync editing for an idle real robot session', () => {
     renderPanel({ inferenceMode: 'robot' });
 
-    expect(screen.getByRole('region', { name: 'Try Results' })).toBeInTheDocument();
-    expect(screen.getByRole('group', { name: 'Inference recording' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Try Results' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Inference recording' })).not.toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: 'Slow Start' }))
       .toBeEnabled();
     expect(screen.getByRole('spinbutton', { name: 'Slow Start duration' }))
       .toBeEnabled();
+    expect(screen.getByRole('spinbutton', { name: 'Dataset FPS' })).toHaveClass('min-w-0');
+    expect(screen.getByPlaceholderText('Enter Policy Path or Repo ID')).toHaveClass('min-w-0');
   });
 
   test('shows duration only after initial pose sync is enabled', () => {
