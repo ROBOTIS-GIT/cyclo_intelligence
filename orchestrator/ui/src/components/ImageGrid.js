@@ -35,7 +35,7 @@ export const getGridColumnCount = (count, width, height = 0, ratios = []) => {
     for (let columns = 1; columns <= maxColumns; columns += 1) {
       const rows = Math.ceil(count / columns);
       const tileHeight = Math.max(200, (height - 8 * (rows - 1)) / rows);
-      const imageHeight = tileHeight - 36; // Only the camera toolbar takes up a row.
+      const imageHeight = tileHeight;
       const tileWidth = (width - 8 * (columns - 1)) / columns;
       const area = Array.from({ length: count }, (_, i) => {
         const ratio = ratios[i] || 4 / 3;
@@ -290,27 +290,38 @@ function RobotImageGrid({ robotType, isActive, responsive, isRecording, headerAc
     return next;
   });
 
+  const cameraAtPointer = (event) => {
+    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-camera-topic]');
+    return target && gridRef.current.contains(target) ? target.dataset.cameraTopic : null;
+  };
+  const cancelCameraDrag = () => {
+    dragRef.current = null;
+    setDropTopic(null);
+  };
   const dragHandlers = (topic) => ({
     onPointerDown: (event) => {
-      if (event.button !== 0) return;
-      dragRef.current = { topic, x: event.clientX, y: event.clientY, target: null };
+      if (event.button !== 0 || event.isPrimary === false || dragRef.current) return;
+      dragRef.current = { topic, pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
       event.currentTarget.setPointerCapture(event.pointerId);
     },
     onPointerMove: (event) => {
       const drag = dragRef.current;
-      if (!drag || Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 6) return;
-      const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-camera-topic]');
-      drag.target = target && gridRef.current.contains(target) ? target.dataset.cameraTopic : null;
-      setDropTopic(drag.target);
+      if (!drag || drag.topic !== topic || drag.pointerId !== event.pointerId
+          || Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 6) return;
+      drag.moved = true;
+      const target = cameraAtPointer(event);
+      setDropTopic(target === topic ? null : target);
     },
     onPointerUp: (event) => {
       const drag = dragRef.current;
-      if (drag?.target) moveCamera(drag.topic, drag.target);
-      dragRef.current = null;
-      setDropTopic(null);
+      if (!drag || drag.topic !== topic || drag.pointerId !== event.pointerId) return;
+      const target = drag.moved ? cameraAtPointer(event) : null;
+      if (target) moveCamera(drag.topic, target);
+      cancelCameraDrag();
       event.currentTarget.releasePointerCapture(event.pointerId);
     },
-    onPointerCancel: () => { dragRef.current = null; setDropTopic(null); },
+    onPointerCancel: cancelCameraDrag,
+    onLostPointerCapture: cancelCameraDrag,
     onKeyDown: (event) => {
       const index = visibleTopics.indexOf(topic);
       const delta = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];

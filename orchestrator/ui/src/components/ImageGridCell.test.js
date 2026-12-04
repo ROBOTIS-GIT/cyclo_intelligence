@@ -56,11 +56,35 @@ test('config label and resize controls do not reconnect the image stream', () =>
   const img = screen.getByRole('img');
   const src = img.src;
   update({ label: 'cam_left_head', style: { width: 350, height: 260 } });
-  expect(screen.getByRole('button', { name: 'Move camera 1' })).toHaveTextContent('cam_left_head');
-  expect(screen.getByRole('button', { name: 'Move camera 1' }).title).toContain('/camera/image/compressed');
+  expect(screen.getByText('cam_left_head').title).toBe('/camera/image/compressed');
+  expect(screen.queryByRole('button', { name: 'Move camera 1' })).not.toBeInTheDocument();
+  expect(screen.getByRole('group', { name: 'Move camera 1' })).toHaveAttribute('tabindex', '0');
   expect(screen.getByRole('button', { name: 'Resize camera 1' })).toBeVisible();
   expect(screen.getByRole('img')).toBe(img);
   expect(img.src).toBe(src);
+});
+
+test('image pointer events reorder without involving rotate, close or resize controls', () => {
+  const onPointerDown = jest.fn();
+  const resizePointerDown = jest.fn();
+  const { defaults } = mountCell({
+    dragHandleProps: { onPointerDown },
+    resizeHandleProps: { onPointerDown: resizePointerDown },
+  });
+  const image = screen.getByRole('img');
+  const src = image.src;
+  expect(image.draggable).toBe(false);
+  fireEvent.pointerDown(image, { button: 0 });
+  expect(onPointerDown).toHaveBeenCalledTimes(1);
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Rotate camera 1' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Rotate camera 1' }));
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Resize camera 1' }));
+  expect(onPointerDown).toHaveBeenCalledTimes(1);
+  expect(resizePointerDown).toHaveBeenCalledTimes(1);
+  expect(defaults.onRotateClick).toHaveBeenCalledWith(0);
+  expect(image.src).toBe(src);
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Close camera 1' }));
+  expect(onPointerDown).toHaveBeenCalledTimes(1);
 });
 
 test.each([0, 90, 180, 270])('contains the entire natural image at %i degrees without reconnecting on resize', (rotationDegrees) => {
@@ -81,7 +105,7 @@ test.each([0, 90, 180, 270])('contains the entire natural image at %i degrees wi
   expect(img.src).toBe(src);
 });
 
-test('rotation and changed incoming resolution resize the same stream, with toolbar outside its viewport', () => {
+test('rotation and changed incoming resolution preserve the stream and separate overlay controls', () => {
   const { update, container, defaults } = mountCell();
   const img = screen.getByRole('img');
   resize(320, 180);
@@ -95,7 +119,7 @@ test('rotation and changed incoming resolution resize the same stream, with tool
   loadImage(img, 480, 640);
   expect(parseFloat(img.style.width)).toBeCloseTo(180);
   expect(parseFloat(img.style.height)).toBeCloseTo(240);
-  // Structural checks ensure controls never overlay the image surface.
+  // Controls are siblings of the viewport, not children of the stream host.
   // eslint-disable-next-line testing-library/no-node-access
   const viewport = container.querySelector('.image-grid-viewport');
   const rotate = screen.getByRole('button', { name: /rotate camera/i });
@@ -213,7 +237,7 @@ test.each([4, 6])('grid width changes rebalance %i real camera cells without rec
     expect(store.getState().ros.assignedImageTopics).toBe(assignments);
   }
   expect(getImageTopicList).toHaveBeenCalledTimes(1);
-  fireEvent.keyDown(screen.getByRole('button', { name: 'Move camera 1' }), { key: 'ArrowRight' });
+  fireEvent.keyDown(screen.getByRole('group', { name: 'Move camera 1' }), { key: 'ArrowRight' });
   expect(screen.getAllByRole('img')[1]).toBe(images[0]);
   expect(images[0].src).toBe(sources[0]);
   fireEvent.click(screen.getByRole('button', { name: 'Close camera 1' }));

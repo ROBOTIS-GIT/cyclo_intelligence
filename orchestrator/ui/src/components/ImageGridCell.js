@@ -16,7 +16,7 @@
 
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import useDocumentVisible from '../hooks/useDocumentVisible';
-import { MdAdd, MdClose, MdDragIndicator, MdRotate90DegreesCw, MdOpenInFull } from 'react-icons/md';
+import { MdAdd, MdClose, MdRotate90DegreesCw, MdOpenInFull } from 'react-icons/md';
 import { useSelector } from 'react-redux';
 import { CYCLO_WEB_VIDEO_SERVER_PORT } from '../config/runtimeConfig';
 import './ImageGrid.css';
@@ -121,6 +121,7 @@ export default function ImageGridCell({
       removeImage();
       const img = document.createElement('img');
       img.alt = topic;
+      img.draggable = false;
       img.className = 'image-grid-stream';
       img.style.objectFit = 'contain';
       img.onload = () => {
@@ -153,16 +154,9 @@ export default function ImageGridCell({
 
   return (
     <div className={`image-grid-cell${dropTarget ? ' image-grid-drop-target' : ''}`} data-cell-idx={idx} data-camera-topic={topic} style={style}>
-      <div className="image-grid-toolbar">
-        {dragHandleProps ? (
-          <button type="button" className="image-grid-drag-handle" aria-label={`Move camera ${idx + 1}`}
-            title={`${topic}\nDrag to reorder; arrow keys move the camera`} {...dragHandleProps}>
-            <MdDragIndicator size={18} className="shrink-0" />
-            <span className="image-grid-topic">{label || topic}</span>
-          </button>
-        ) : <span className="image-grid-topic" title={topic || ''}>{label || topic || ''}</span>}
-        {hasTopic && (
-          <>
+      {hasTopic && <div className="image-grid-toolbar">
+        <span className="image-grid-topic" title={topic}>{label || topic}</span>
+          <div className="image-grid-actions">
             <button
               type="button"
               className="image-grid-tool"
@@ -181,10 +175,14 @@ export default function ImageGridCell({
             >
               <MdClose size={20} />
             </button>
-          </>
-        )}
-      </div>
-      <div ref={containerRef} className="image-grid-viewport">
+          </div>
+      </div>}
+      <div ref={containerRef}
+        className={`image-grid-viewport${hasTopic && dragHandleProps ? ' image-grid-draggable' : ''}`}
+        role={hasTopic && dragHandleProps ? 'group' : undefined}
+        tabIndex={hasTopic && dragHandleProps ? 0 : undefined}
+        aria-label={hasTopic && dragHandleProps ? `Move camera ${idx + 1}` : undefined}
+        {...(hasTopic ? dragHandleProps : {})}>
         {!hasTopic && (
           <button
             type="button"
