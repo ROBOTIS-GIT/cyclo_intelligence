@@ -72,6 +72,7 @@ class _RecordingCommand:
         SET_TASK_INFO = 15
         CANCEL_SEGMENT = 16
         GET_RESULT = 17
+        SELECT_SESSION = 18
 
 
 class _Dummy:
@@ -187,6 +188,9 @@ def _service_with_logger():
     from cyclo_data.services.command_receipts import CommandReceipts
     service._receipts = CommandReceipts()
     service._shutting_down = False
+    service._finish_episode_lock = RLock()
+    service._finish_episode_thread = None
+    service._robot_type = 'ffw_sg2_rev1'
     service._node = SimpleNamespace(get_logger=lambda: logger)
     return service, logger
 
@@ -533,7 +537,10 @@ def test_ensure_data_manager_reuses_same_task_without_candidate_scan(
     updates = []
     existing = SimpleNamespace(
         _save_repo_name="Task_42_pick_MCAP",
+        _task_info=SimpleNamespace(record_inference_mode=False),
         is_recording=lambda: False,
+        get_status=lambda: 'idle',
+        saved_subtask_indices_for_full_episode=lambda: set(),
         update_task_info=lambda task_info: updates.append(task_info),
     )
     service._data_manager = existing

@@ -42,8 +42,9 @@ export default function OperationWorkspace() {
   const robotType = useSelector((state) => state.tasks.robotType);
   const joystickMode = useSelector((state) => state.tasks.joystickMode);
   const inferenceStatus = useSelector((state) => state.tasks.inferenceStatus);
-  const isRecording = useSelector((state) => state.tasks.recordStatus.topicReceived &&
-    state.tasks.recordStatus.recordPhase === RecordPhase.RECORDING);
+  const isRecording = useSelector((state) => (state.tasks.recordStatus.topicReceived &&
+    state.tasks.recordStatus.recordPhase === RecordPhase.RECORDING) ||
+    Boolean(state.tasks.inferenceRecordingStatus?.topicReceived && state.tasks.inferenceRecordingStatus?.running));
   const recordingBusy = useSelector((state) => state.tasks.recordStatus.running ||
     state.tasks.recordStatus.recordPhase !== RecordPhase.READY);
   const { sendRecordCommand } = useRosServiceCaller('record');

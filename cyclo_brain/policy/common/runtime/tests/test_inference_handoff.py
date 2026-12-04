@@ -15,7 +15,7 @@ from .test_service_handler import FakeRequester as LifecycleRequester
 from inference_context.execution import ExecutionContext
 from main_runtime.execution_feedback import ExecutionFeedback
 from main_runtime.service_handler import (
-    CMD_PAUSE, CMD_RESUME, CMD_START, CMD_STOP, CMD_UNLOAD, CMD_UPDATE_INSTRUCTION,
+    CMD_PAUSE, CMD_RESUME, CMD_START, CMD_STOP, CMD_UNLOAD, CMD_UPDATE_INSTRUCTION, CMD_STATUS,
     ServiceHandler,
 )
 from main_runtime.session_state import SessionState
@@ -92,6 +92,78 @@ def test_resume_keeps_loaded_session_without_load_or_new_ui_request(mode):
     assert session.model_path == "/models/actual" and session.task_instruction == "pick"
     assert not handler.runtime_snapshot()["handoff_pending"]
     assert not robot.holds
+
+
+def _coordinated_session(mode):
+    handler, session, loop, robot = setup_session(mode=mode, running=False)
+    assert handler.handle(SimpleNamespace(
+        command=CMD_START, publish_to_robot=True, orchestrated_handoff=True)).success
+    robot.transition('yielded', 'teleop')
+    handler.poll_handoff()
+    return handler, session, loop, robot
+
+
+def test_coordinated_handoff_waits_for_recorder_and_consumes_token_once(mode):
+    handler, session, loop, robot = _coordinated_session(mode)
+    paused = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    assert paused.handoff_token and not paused.handoff_ready
+    robot.transition('ready')
+    for _ in range(5):
+        handler.poll_handoff()
+        assert session.paused and not loop._running
+    ready = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    assert ready.handoff_ready and ready.handoff_token != paused.handoff_token
+    request = SimpleNamespace(command=CMD_RESUME, handoff_token=ready.handoff_token)
+    assert handler.handle(request).success
+    assert loop._running and not session.paused
+    assert session.task_instruction == 'pick'
+    assert not handler.handle(request).success
+
+
+@pytest.mark.parametrize('cancel', [CMD_PAUSE, CMD_STOP, CMD_UNLOAD, 'transition', 'fault'])
+def test_coordinated_handoff_rejects_late_resume(mode, cancel):
+    handler, session, loop, robot = _coordinated_session(mode)
+    robot.transition('ready')
+    ready = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    if cancel == 'transition':
+        robot.transition('yielded', 'teleop')
+        robot.transition('ready')
+    elif cancel == 'fault':
+        robot.transition('blocked', 'source_missing')
+    else:
+        assert handler.handle(SimpleNamespace(command=cancel)).success
+    result = handler.handle(SimpleNamespace(command=CMD_RESUME, handoff_token=ready.handoff_token))
+    assert not result.success and not loop._running
+    assert not robot.commands
+
+
+def test_coordinated_handoff_checks_revision_again_at_start(mode, monkeypatch):
+    handler, session, loop, robot = _coordinated_session(mode)
+    robot.transition('ready')
+    ready = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    start = loop.start
+
+    def changed_source(**kwargs):
+        robot.transition('yielded', 'teleop')
+        robot.transition('ready')
+        return start(**kwargs)
+
+    monkeypatch.setattr(loop, 'start', changed_source)
+    assert not handler.handle(SimpleNamespace(command=CMD_RESUME, handoff_token=ready.handoff_token)).success
+    assert not loop._running and not robot.commands
+
+
+def test_coordinated_handoff_waits_for_inflight_prediction(mode, monkeypatch):
+    handler, session, loop, robot = _coordinated_session(mode)
+    robot.transition('ready')
+    monkeypatch.setattr(loop, 'prediction_pending', lambda: True)
+    waiting = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    assert waiting.handoff_token and not waiting.handoff_ready
+    assert not handler.handle(SimpleNamespace(command=CMD_RESUME, handoff_token=waiting.handoff_token)).success
+    monkeypatch.setattr(loop, 'prediction_pending', lambda: False)
+    ready = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    assert ready.handoff_token == waiting.handoff_token and ready.handoff_ready
+    assert handler.handle(SimpleNamespace(command=CMD_RESUME, handoff_token=ready.handoff_token)).success
 
 
 @pytest.mark.parametrize("command", [CMD_PAUSE, CMD_STOP, CMD_UNLOAD])

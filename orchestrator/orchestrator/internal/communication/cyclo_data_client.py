@@ -10,7 +10,7 @@
 
 The cyclo_data node (see cyclo_data/cyclo_data_node.py) advertises the
 data-plane services under /data/*. This client is the orchestrator-side
-counterpart: one object that owns the five clients and offers typed
+counterpart: one object that owns the service clients and offers typed
 per-operation methods.
 
 Wiring status (Step 3 Part C is split into three sub-commits):
@@ -38,6 +38,7 @@ import uuid
 from typing import Optional
 
 from interfaces.msg import TaskInfo
+from shared.recording_contract import MANUAL_RECORDING, INFERENCE_RECORDING
 from interfaces.srv import (
     EditDataset,
     GetConversionStatus,
@@ -54,7 +55,8 @@ logger = logging.getLogger(__name__)
 
 
 SERVICE_NAMES = {
-    'recording': '/data/recording',
+    'recording': MANUAL_RECORDING.service,
+    'inference_recording': INFERENCE_RECORDING.service,
     'convert': '/data/convert',
     'convert_status': '/data/convert/status',
     'hub': '/data/hub',
@@ -87,6 +89,9 @@ class CycloDataClient:
         self._recording = node.create_client(
             RecordingCommand, SERVICE_NAMES['recording'],
             callback_group=self._cb_group)
+        self._inference_recording = node.create_client(
+            RecordingCommand, SERVICE_NAMES['inference_recording'],
+            callback_group=self._cb_group)
         self._convert = node.create_client(
             StartConversion, SERVICE_NAMES['convert'],
             callback_group=self._cb_group)
@@ -113,6 +118,7 @@ class CycloDataClient:
         urdf_path: str = '',
         segment_index: int = 0,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        *, inference: bool = False,
     ) -> CallResult:
         req = RecordingCommand.Request()
         req.command = command
@@ -123,23 +129,27 @@ class CycloDataClient:
         req.topics = list(topics or [])
         req.urdf_path = urdf_path
         req.segment_index = int(segment_index)
-        if not self._recording.wait_for_service(timeout_sec=0.0):
-            return CallResult(False, 'cyclo_data recording service unavailable')
+        client = self._inference_recording if inference else self._recording
+        label = 'inference_recording' if inference else 'recording'
+        if not client.wait_for_service(timeout_sec=0.0):
+            return CallResult(False, f'cyclo_data {label} service unavailable')
         try:
-            result = self._call(self._recording, req, timeout_sec, 'recording')
+            result = self._call(client, req, timeout_sec, label)
         except Exception as exc:
             logger.warning('Recording transport raised; querying receipt: %s', exc)
-            return self.query_recording_result(req.request_id)
+            return self.query_recording_result(req.request_id, inference=inference)
         if result.response is None:
-            return self.query_recording_result(req.request_id)
+            return self.query_recording_result(req.request_id, inference=inference)
         return self._recording_result(req.request_id, result)
 
-    def query_recording_result(self, request_id, timeout_sec=1.0):
+    def query_recording_result(self, request_id, timeout_sec=1.0, *, inference=False):
         req = RecordingCommand.Request()
         req.command = RecordingCommand.Request.GET_RESULT
         req.request_id = request_id
         try:
-            result = self._call(self._recording, req, timeout_sec, 'recording')
+            client = self._inference_recording if inference else self._recording
+            label = 'inference_recording' if inference else 'recording'
+            result = self._call(client, req, timeout_sec, label)
         except Exception as exc:
             result = CallResult(False, f'Recording receipt query failed: {exc}')
         return self._recording_result(request_id, result)

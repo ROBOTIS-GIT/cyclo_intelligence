@@ -16,6 +16,7 @@ import reducer, {
   setCameraRecordingMonitor,
   setInferenceMode,
   setInferenceStatus,
+  setInferenceRecordingStatus,
   setInferenceTaskInfo,
   setRecordTaskInfo,
   setRecordingMonitor,
@@ -24,6 +25,17 @@ import {
   getInferenceTaskInfoKey,
   getRecordTaskInfoKey,
 } from '../../utils/taskInfoSync';
+
+test('unchanged inference recording heartbeat preserves selector identity', () => {
+  const payload = { topicReceived: true, running: true, taskNum: '1' };
+  const state = reducer(undefined, setInferenceRecordingStatus(payload));
+  const repeated = reducer(state, setInferenceRecordingStatus({ ...payload }));
+  expect(repeated).toBe(state);
+  expect(repeated.inferenceRecordingStatus).toBe(state.inferenceRecordingStatus);
+  const changed = reducer(repeated, setInferenceRecordingStatus({ running: false }));
+  expect(changed.inferenceRecordingStatus).not.toBe(state.inferenceRecordingStatus);
+  expect(changed.inferenceRecordingStatus.running).toBe(false);
+});
 
 test.each([true, false])('canonical Action Steps topic wins when it arrives before acknowledgement: %s', (topicFirst) => {
   let state = reducer(undefined, setInferenceTaskInfo({

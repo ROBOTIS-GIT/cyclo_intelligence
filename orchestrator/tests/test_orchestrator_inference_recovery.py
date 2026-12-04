@@ -82,7 +82,8 @@ def session(monkeypatch):
     node._loaded_inference_initial_pose_sync_duration_s = 5.0
     node.on_recording = True
     node.on_inference = True
-    node._inference_recording = SimpleNamespace(session_id='active-recording')
+    node._inference_recording = SimpleNamespace(session_id='active-recording', save=Mock(),
+                                              detach=Mock(), poll=lambda: '')
     node.timer_manager = None
     node.robot_type = 'ffw_sg2'
     node.commands = []

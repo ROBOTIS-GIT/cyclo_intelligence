@@ -123,6 +123,16 @@ def test_record_folder_naming_is_unchanged(tmp_path):
     assert DataManager._make_save_repo_name(tmp_path, info) == 'Task_123_peanut_MCAP'
 
 
+def test_linked_recording_folder_uses_record_task_without_mutating_metadata(tmp_path):
+    info = SimpleNamespace(task_type='record', task_num='123', task_name='peanut',
+                           record_inference_mode=True)
+    original = vars(info).copy()
+    assert DataManager._make_save_repo_name(tmp_path, info) == 'Task_123_peanut_inference_MCAP'
+    assert vars(info) == original
+    info.record_inference_mode = False
+    assert DataManager._make_save_repo_name(tmp_path, info) == 'Task_123_peanut_MCAP'
+
+
 @pytest.mark.parametrize('task_type', ['inference', 'record'])
 def test_only_record_sessions_search_for_resumable_subtasks(monkeypatch, tmp_path, task_type):
     from unittest.mock import Mock

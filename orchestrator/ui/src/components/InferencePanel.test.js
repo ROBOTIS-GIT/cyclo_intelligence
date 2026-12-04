@@ -89,7 +89,7 @@ describe('InferencePanel initial pose sync settings', () => {
     expect(record.parentElement.previousElementSibling.tagName).toBe('HR');
     expect(screen.getByText('Record').parentElement).toHaveClass('w-28');
     expect(screen.getByLabelText('About recording during inference').parentElement)
-      .toHaveAttribute('title', expect.stringContaining('Automatically start recording with inference and save on Stop'));
+      .toHaveAttribute('title', expect.stringContaining('Record a separate episode from inference Start to Stop'));
     fireEvent.click(record);
     expect(record).toBeChecked();
     expect(store.getState().tasks.inferenceTaskInfo.recordInferenceMode).toBe(true);

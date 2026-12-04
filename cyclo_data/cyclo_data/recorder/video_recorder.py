@@ -8,11 +8,14 @@
 
 """Per-camera raw-spool recorder for recording format v2.
 
-Recording-time work is intentionally tiny: the ROS callback copies the
-CompressedImage payload into a bounded queue, and the camera video worker
+Recording-time work is intentionally tiny: the ROS callback enqueues immutable
+CompressedImage bytes, and the camera video worker
 appends those JPEG bytes to ``videos/<cam>.mjpeg.tmp``. ffmpeg and
 Parquet writes stay off the video hot path so pipe backpressure and
 pyarrow warm-up cannot make the camera queue backlog.
+
+Concurrent recording sessions share one camera subscription and one payload
+copy per frame, but retain independent monitored queues and disk writers.
 
 On STOP, writers are drained and the raw MJPEG spool is left on disk as
 ``videos/<cam>.mjpeg.tmp`` so the service response is not blocked by
@@ -269,8 +272,10 @@ class VideoRecorder:
         callback_group: Optional[CallbackGroup] = None,
         ffmpeg_bin: str = "ffmpeg",
         framerate_hint: int = 30,
+        camera_source=None,
     ) -> None:
         self._node = node
+        self._camera_source = camera_source
         self._cameras_spec = dict(cameras)
         self._cb_group = callback_group or ReentrantCallbackGroup()
         self._ffmpeg_bin = shutil.which(ffmpeg_bin) or ffmpeg_bin
@@ -429,7 +434,9 @@ class VideoRecorder:
                     f"{stream.mp4_path.name} (raw spool)"
                 )
 
-            self._recording_active.set()
+            with self._callback_cond:
+                self._recording_started_monotonic_ns = time.monotonic_ns()
+                self._recording_active.set()
 
     def stop_episode(self) -> Dict[str, Dict[str, object]]:
         """Drain workers, close sidecars, leave remux work to the background."""
@@ -517,14 +524,15 @@ class VideoRecorder:
                 metadata_queue=Queue(),
             )
             self._reset_camera_monitor_state(stream, time.monotonic_ns())
-            stream.subscription = self._node.create_subscription(
-                CompressedImage,
-                topic,
-                lambda msg, s=stream: self._on_frame(s, msg),
-                _SUB_QOS,
-                callback_group=self._cb_group,
-            )
             self._streams[cam_name] = stream
+            if self._camera_source is not None:
+                stream.subscription = self._camera_source.subscribe(
+                    topic, lambda frame, s=stream: self._on_frame(
+                        s, frame.message, shared_frame=frame), _SUB_QOS)
+            else:
+                stream.subscription = self._node.create_subscription(
+                    CompressedImage, topic, lambda msg, s=stream: self._on_frame(s, msg),
+                    _SUB_QOS, callback_group=self._cb_group)
             self._node.get_logger().info(
                 f"VideoRecorder: {cam_name} <- {topic} subscribed (idle)"
             )
@@ -888,22 +896,25 @@ class VideoRecorder:
         for stream in self._streams.values():
             if stream.subscription is not None:
                 try:
-                    self._node.destroy_subscription(stream.subscription)
+                    if getattr(self, '_camera_source', None) is not None:
+                        self._camera_source.unsubscribe(stream.subscription)
+                    else:
+                        self._node.destroy_subscription(stream.subscription)
                 except Exception:  # pragma: no cover - destroy is best-effort
                     pass
                 stream.subscription = None
         self._streams.clear()
 
-    def _on_frame(self, stream: _CameraStream, msg: CompressedImage) -> None:
+    def _on_frame(self, stream: _CameraStream, msg: CompressedImage, *, shared_frame=None) -> None:
         detailed = self._diagnostics_enabled
         callback_enter_ns = self._now_ns() if detailed else None
-        recv_monotonic_ns = time.monotonic_ns()
+        recv_monotonic_ns = shared_frame.monotonic_ns if shared_frame is not None else time.monotonic_ns()
         header_ns = (
             int(msg.header.stamp.sec) * 1_000_000_000
             + int(msg.header.stamp.nanosec)
         )
         header_read_ns = self._now_ns()
-        recv_ns = header_read_ns
+        recv_ns = shared_frame.received_ns if shared_frame is not None else header_read_ns
         header_minus_recv_ns = header_ns - recv_ns
         self._note_camera_monitor_sample(
             stream,
@@ -914,12 +925,16 @@ class VideoRecorder:
         with self._callback_cond:
             if not self._recording_active.is_set():
                 return
+            if shared_frame is not None and (
+                    self._streams.get(stream.name) is not stream or
+                    recv_monotonic_ns < self._recording_started_monotonic_ns):
+                return  # A delayed callback must not enter a later episode.
             self._active_callbacks += 1
         try:
             with stream.state_lock:
                 stream.frames_received += 1
             bytes_copy_start_ns = self._now_ns() if detailed else None
-            data = bytes(msg.data)
+            data = shared_frame.data if shared_frame is not None else bytes(msg.data)
             bytes_copy_done_ns = self._now_ns() if detailed else None
             if len(data) < 2 or data[:2] != _JPEG_SOI:
                 with stream.state_lock:

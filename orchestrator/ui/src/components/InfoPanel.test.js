@@ -28,6 +28,16 @@ function setup(record = {}, inferencePhase = InferencePhase.PAUSED) {
 
 beforeEach(() => jest.clearAllMocks());
 
+test('Record destination never changes to the inference folder', () => {
+  const { store, sendRecordCommand } = setup({
+    recordingOrigin: 'inference', taskNum: '42', taskName: 'actual', recordPhase: RecordPhase.RECORDING,
+  });
+  expect(screen.getByText('Task_record-1_record-task_MCAP')).toBeInTheDocument();
+  expect(screen.queryByText('Task_42_actual_inference_MCAP')).not.toBeInTheDocument();
+  expect(store.getState().tasks.recordTaskInfo.taskName).toBe('record-task');
+  expect(sendRecordCommand).not.toHaveBeenCalled();
+});
+
 test('Record inputs can shrink within a narrow settings panel', () => {
   setup();
   expect(screen.queryByText('Add License')).not.toBeInTheDocument();

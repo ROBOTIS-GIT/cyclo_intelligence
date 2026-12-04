@@ -57,6 +57,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
   const savingInProgress = localSavingInProgress || recordStatus.recordPhase === RecordPhase.SAVING;
   const [serverResetInProgress, setServerResetInProgress] = useState(false);
   const lastServerEpisodeRef = useRef(null);
+  const lastRecordingSessionRef = useRef(null);
   const commandSequenceInProgressRef = useRef(false);
   const pendingEpisodeResetRef = useRef(null);
 
@@ -84,6 +85,9 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
   const isPlanMode = plannedCountNumber > 0;
   const isSingleMode = plannedCountNumber === 0;
   const currentFullEpisodeIndex = Number(recordStatus.currentEpisodeNumber || 0);
+  const recordingSessionKey = JSON.stringify([
+    recordStatus.taskNum, recordStatus.taskName, recordStatus.recordingOrigin || 'manual',
+  ]);
   // Take both the task identity and the discard target from the same status.
   // A new task may restart numbering at zero without remounting this panel.
   const statusMatchesTask = Boolean(
@@ -126,6 +130,13 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
   useEffect(() => {
     if (!recordStatus.topicReceived) return;
     if (commandSequenceInProgressRef.current) return;
+
+    if (lastRecordingSessionRef.current !== recordingSessionKey) {
+      lastRecordingSessionRef.current = recordingSessionKey;
+      lastServerEpisodeRef.current = currentFullEpisodeIndex;
+      pendingEpisodeResetRef.current = null;
+      setServerResetInProgress(false);
+    }
 
     if (pendingEpisodeResetRef.current) {
       const pendingReset = pendingEpisodeResetRef.current;
@@ -229,6 +240,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
     planComplete,
     plannedCountNumber,
     currentFullEpisodeIndex,
+    recordingSessionKey,
     recordStatus.recordingOperationMessage,
     recordStatus.recordingOperationStage,
     recordStatus.recordingOperationStatus,
@@ -419,7 +431,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
       if (serverResetInProgress) return;
       if (commandSequenceInProgressRef.current) return;
       commandSequenceInProgressRef.current = true;
-      const isActiveRecording = slotIdx === activeSlotIndex && isRecording;
+      const isActiveRecording = slotIdx === (isSingleMode ? 0 : activeSlotIndex) && isRecording;
       const serverIdx = slotToServerIdx[slotIdx];
       try {
         if (isActiveRecording) {
@@ -444,6 +456,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
       activeSlotIndex,
       dispatch,
       isRecording,
+      isSingleMode,
       runCommand,
       savingInProgress,
       serverResetInProgress,
@@ -516,7 +529,7 @@ export default function SegmentPanel({ shortcutsEnabled = true, actionsTarget = 
         }
       } else if (e.key === 'Escape') {
         if (isRecording && !savingInProgress && !serverResetInProgress) {
-          handleSlotTrash(activeSlotIndex);
+          handleSlotTrash(isSingleMode ? 0 : activeSlotIndex);
         }
       }
     };

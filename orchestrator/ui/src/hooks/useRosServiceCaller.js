@@ -15,7 +15,7 @@
 // Author: Kiwoong Park, Seongwoo Kim
 
 import { useCallback, useRef, useEffect } from 'react';
-import { shallowEqual, useSelector } from 'react-redux';
+import { shallowEqual, useSelector, useStore } from 'react-redux';
 import ROSLIB from 'roslib';
 import PageType from '../constants/pageType';
 import TaskCommand from '../constants/taskCommand';
@@ -132,6 +132,7 @@ export function buildPolicySelectionTaskInfo(taskInfo = {}) {
 }
 
 export function useRosServiceCaller(taskContext) {
+  const store = useStore();
   const recordTaskInfo = useSelector(selectRecordTaskInfo, shallowEqual);
   const inferenceTaskInfo = useSelector(selectInferenceTaskInfo, shallowEqual);
   const trainingInfo = useSelector((state) => state.training.trainingInfo);
@@ -265,9 +266,13 @@ export function useRosServiceCaller(taskContext) {
         : ['start_inference', 'stop_inference', 'resume_inference', 'update_instruction', 'get_inference_status'].includes(command)
           ? 'inference'
           : 'record';
+      const status = store.getState().tasks.recordStatus;
+      const manualSnapshot = status.recordingOrigin !== 'inference' && status.taskInfo;
       const taskInfo = taskType === 'inference'
         ? inferenceTaskInfoRef.current
-        : recordTaskInfoRef.current;
+        : LONG_RECORDING_COMMANDS.has(command)
+          ? (manualSnapshot || recordTaskInfoRef.current)
+          : recordTaskInfoRef.current;
       try {
         let command_enum;
         switch (command) {
@@ -405,12 +410,13 @@ export function useRosServiceCaller(taskContext) {
             task_instruction: taskInstruction,
             subtask_instruction: subtaskInstruction,
             policy_path: policyPath,
-            record_inference_mode: Boolean(taskInfo.recordInferenceMode) &&
+            record_inference_mode: taskType === 'inference' && Boolean(taskInfo.recordInferenceMode) &&
               (!['start_inference', 'resume_inference'].includes(command) || inferenceMode === 'robot'),
             tags: [
               `inference_mode:${inferenceMode}`,
               ...(Number.isInteger(options.fullEpisodeIndex)
                 ? [`recording_full_episode_index:${options.fullEpisodeIndex}`] : []),
+              ...(taskType === 'record' ? ['recording_origin:manual'] : []),
             ],
             control_hz: Number(taskInfo.controlHz || 100),
             inference_hz: Number(taskInfo.inferenceHz || 15),
@@ -474,7 +480,7 @@ export function useRosServiceCaller(taskContext) {
         throw new Error(`${error.message || error}`);
       }
     },
-    [callService, taskContext]
+    [callService, store, taskContext]
   );
 
   const sendRobotPoseCommand = useCallback(

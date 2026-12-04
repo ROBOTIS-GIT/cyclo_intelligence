@@ -125,6 +125,7 @@ const InferencePanel = ({ embedded = false, isActive = true }) => {
   const syncTimerRef = useRef(null);
 
   const { sendRecordCommand } = useRosServiceCaller('inference');
+  const inferenceRecording = useSelector((state) => state.tasks.inferenceRecordingStatus);
 
   const handleChange = useCallback(
     (field, value) => {
@@ -786,7 +787,7 @@ const InferencePanel = ({ embedded = false, isActive = true }) => {
       <div className="flex items-center mb-2.5">
         <div className={clsx(classLabel, 'flex items-center gap-1')}>
           <Tooltip
-            content="Automatically start recording with inference and save on Stop, using the task and subtask settings in the Record tab. Configure recording before Start. A recording started manually is not stopped automatically."
+            content="Record a separate episode from inference Start to Stop. Manual Record, Save and Discard remain independent. Teleop handoff saves this episode; automatic resume starts the next one. Subtasks are not used."
           >
             <MdInfoOutline aria-label="About recording during inference" className="shrink-0 text-gray-400 hover:text-gray-600 cursor-help" size={14} />
           </Tooltip>
@@ -800,6 +801,12 @@ const InferencePanel = ({ embedded = false, isActive = true }) => {
             dispatch(setInferenceTaskInfo({ recordInferenceMode: event.target.checked }));
             dispatch(markLocalTaskInfoEdited({ source: 'inference' }));
           }} />
+        {inferenceRecording?.topicReceived && inferenceRecording.running && (
+          <span className="ml-2 text-xs font-semibold text-green-700 dark:text-green-400"
+            title={`Task_${inferenceRecording.taskNum}_${inferenceRecording.taskName}_inference_MCAP`}>
+            Recording
+          </span>
+        )}
       </div>
       </>}
 

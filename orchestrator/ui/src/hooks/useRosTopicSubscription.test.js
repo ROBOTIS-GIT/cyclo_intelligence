@@ -22,7 +22,7 @@ jest.mock('../store/store', () => ({
   __esModule: true, default: { getState: jest.fn(() => ({ tasks: { inferenceStatus: {} }, ui: {} })) },
 }));
 jest.mock('react-hot-toast', () => ({
-  __esModule: true, default: { error: jest.fn() },
+  __esModule: true, default: { error: jest.fn(), success: jest.fn() },
 }));
 
 describe('central inference status subscription', () => {
@@ -171,6 +171,40 @@ describe('central inference status subscription', () => {
       expect(store.getState().tasks.plannedSubTasks).toEqual(['pick', 'place']);
     },
   );
+
+  test('manual status ignores legacy inference messages', async () => {
+    const { store, result } = await subscribe();
+    await act(async () => { await result.current.subscribeToRecordingStatus(); });
+    for (const inferred of [false, true, false]) {
+      act(() => callback({ record_phase: RecordPhase.READY, task_info: {
+        task_type: 'record', task_num: '42', task_name: 'demo', record_inference_mode: inferred,
+      } }));
+      expect(store.getState().tasks.recordStatus.recordingOrigin).toBe('manual');
+    }
+  });
+
+  test('single-episode inference status does not replace the manual subtask draft', async () => {
+    const { store, result } = await subscribe();
+    appStore.getState.mockReturnValue({ tasks: { inferenceStatus: {} }, ui: { currentPage: PageType.RECORD } });
+    await act(async () => { await result.current.subscribeToRecordingStatus(); });
+    const manual = {
+      task_type: 'record', task_num: '42', task_name: 'demo',
+      task_instruction: ['manual instruction'], subtask_instruction: ['pick', 'place'],
+    };
+    act(() => callback({ record_phase: RecordPhase.READY, task_info: manual }));
+    const draft = store.getState().tasks.recordTaskInfo;
+    expect(store.getState().tasks.plannedSubTasks).toEqual(['pick', 'place']);
+    act(() => callback({ record_phase: RecordPhase.RECORDING, task_info: {
+      ...manual, task_num: '43', record_inference_mode: true, subtask_instruction: [],
+    } }));
+    expect(store.getState().tasks.recordTaskInfo).toEqual(draft);
+    expect(store.getState().tasks.plannedSubTasks).toEqual(['pick', 'place']);
+    expect(store.getState().tasks.recordStatus.taskInfo).toMatchObject({
+      taskNum: '42', subtaskInstruction: ['pick', 'place'], recordInferenceMode: false,
+    });
+    act(() => callback({ record_phase: RecordPhase.READY, task_info: manual }));
+    expect(store.getState().tasks.recordTaskInfo).toEqual(draft);
+  });
 
   test.each([PageType.RECORD, PageType.INFERENCE])(
     'camera warnings resume on %s after Autonomy Studio without losing recording state', async (page) => {

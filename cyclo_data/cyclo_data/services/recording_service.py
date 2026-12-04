@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Optional
 
 from cyclo_data.recorder.camera_info_snapshot import CameraInfoSnapshot
+from cyclo_data.recorder.camera_source import CameraSource
 from cyclo_data.recorder.rosbag_control import RosbagControl
 from cyclo_data.recorder.session_manager import DataManager
 from cyclo_data.recorder.transcoder import TranscodeWorker
@@ -45,6 +46,7 @@ from orchestrator.internal.device_manager.cpu_checker import CPUChecker
 from orchestrator.internal.device_manager.ram_checker import RAMChecker
 from orchestrator.internal.device_manager.storage_checker import StorageChecker
 from shared.robot_configs import schema as robot_schema
+from shared.recording_contract import MANUAL_RECORDING, INFERENCE_RECORDING
 
 from interfaces.msg import DataOperationStatus, RecordingStatus
 from interfaces.srv import RecordingCommand
@@ -73,22 +75,36 @@ _COMMAND_NAMES = {
 
 
 class RecordingService:
-    SERVICE_NAME = '/data/recording'
-    STATUS_TOPIC = '/data/recording/status'
+    SERVICE_NAME = MANUAL_RECORDING.service
+    STATUS_TOPIC = MANUAL_RECORDING.status
     STATUS_PERIOD_SEC = 0.2  # 5 Hz
 
     # Matches orchestrator.OrchestratorNode.DEFAULT_SAVE_ROOT_PATH so the
     # on-disk layout is identical during the C2d-3 → C2d-4 handoff.
     DEFAULT_SAVE_ROOT_PATH = Path.home() / '.cache/huggingface/lerobot'
 
-    def __init__(self, node, status_publisher):
+    def __init__(self, node, status_publisher, *, inference=False, transcoder=None,
+                 peer=None):
         self._node = node
+        self._destination_lock = peer._destination_lock if peer is not None else threading.RLock()
+        self._peer = peer
+        if peer is not None:
+            peer._peer = self
+        self._inference = inference
+        self._camera_source = (peer._camera_source if peer is not None else CameraSource(
+            node, callback_group=getattr(node, 'io_callback_group', None)))
+        if inference:
+            self.SERVICE_NAME = INFERENCE_RECORDING.service
+            self.STATUS_TOPIC = INFERENCE_RECORDING.status
         self._shutting_down = False
         self._command_lock = threading.Lock()
         self._receipts = CommandReceipts()
         self._active_request_id = ''
-        self._status_pub = status_publisher  # umbrella /data/status
-        self._rosbag = RosbagControl(node)
+        self._status_pub = status_publisher  # origin-specific operation events
+        self._rosbag = (RosbagControl(
+            node, service_name=INFERENCE_RECORDING.bag_service,
+            action_event_topic=INFERENCE_RECORDING.action_event)
+            if inference else RosbagControl(node))
 
         self._data_manager: Optional[DataManager] = None
         self._robot_type: str = ''
@@ -114,9 +130,10 @@ class RecordingService:
         # doesn't reissue what REFRESH_TOPICS already did.
         self._last_prepared_topics: tuple = ()
         # Background transcoder converts each episode's raw MJPEG MP4s
-        # into H.264 after STOP. One pool per service instance, lazily
-        # initialised on first STOP so process startup stays cheap.
-        self._transcoder: Optional[TranscodeWorker] = None
+        # into H.264 after STOP. CycloDataNode shares a lazy pool between
+        # both origins so simultaneous capture does not double its workers.
+        self._transcoder: Optional[TranscodeWorker] = transcoder
+        self._owns_transcoder = transcoder is None
 
         # The 5 Hz _publish_recording_status timer runs on io_callback_group
         # (Reentrant) while _callback runs on state_callback_group
@@ -133,7 +150,7 @@ class RecordingService:
         # session_manager exists so the UI's CPU/RAM/Storage panel keeps
         # rendering live values between recordings. Once a DataManager is
         # active, its own CPUChecker takes over (this one stays unused).
-        self._cpu_checker = CPUChecker()
+        self._cpu_checker = None if inference else CPUChecker()
 
         self._recording_status_pub = node.create_publisher(
             RecordingStatus, self.STATUS_TOPIC, 10)
@@ -195,7 +212,7 @@ class RecordingService:
                 self._node.get_logger().warning(
                     f'CameraInfoSnapshot.close failed: {exc}')
             self._camera_info = None
-        if self._transcoder is not None:
+        if self._transcoder is not None and getattr(self, '_owns_transcoder', True):
             try:
                 self._transcoder.shutdown(wait=False)
             except Exception as exc:  # noqa: BLE001
@@ -280,7 +297,7 @@ class RecordingService:
     # ------------------------------------------------------------------
 
     @contextmanager
-    def edit_task(self, task_dir: Path):
+    def edit_task(self, task_dir: Path, *, guard_transcoder=True):
         """Allow idle deletion without racing commands or video conversion."""
         # Recording commands need free executor threads for rosbag responses.
         if not self._command_lock.acquire(blocking=False):
@@ -297,7 +314,7 @@ class RecordingService:
             if selected and dm.saved_subtask_indices_for_full_episode():
                 raise RuntimeError('Finish or discard the current episode before editing this task')
             worker = self._transcoder
-            with worker.edit_task(task_dir) if worker is not None else nullcontext():
+            with worker.edit_task(task_dir) if worker is not None and guard_transcoder else nullcontext():
                 try:
                     yield
                 finally:
@@ -309,42 +326,63 @@ class RecordingService:
             self._command_lock.release()
 
     def _ensure_data_manager(self, task_info, robot_type: str) -> DataManager:
+        with getattr(self, '_destination_lock', nullcontext()):
+            peer = getattr(self, '_peer', None)
+            if peer is not None:
+                name = DataManager._make_save_repo_name(self.DEFAULT_SAVE_ROOT_PATH, task_info)
+                with peer._session_lock:
+                    other = peer._data_manager
+                if other is not None and other._save_repo_name == name:
+                    raise ValueError('Manual and inference sessions must use different recording folders')
+            return self._ensure_local_data_manager(task_info, robot_type)
+
+    def _ensure_local_data_manager(self, task_info, robot_type: str) -> DataManager:
         with self._session_lock:
             existing = self._data_manager
             if existing is not None and existing.is_recording():
                 if robot_type and robot_type != self._robot_type:
                     raise ValueError('Cannot change robot while recording')
                 return existing
-            self._robot_type = robot_type
+        if existing is not None and existing.get_status() != 'idle':
+            raise ValueError('Wait for recording to become idle before changing sessions')
+        if self._finish_episode_in_progress():
+            raise ValueError('Wait for episode archive before changing recording settings')
+        target = existing
         save_repo_name = DataManager._make_save_repo_name(
             self.DEFAULT_SAVE_ROOT_PATH,
             task_info,
         )
-        if (existing is not None
-                and getattr(existing, '_save_repo_name', None) == save_repo_name):
-            # Same task as before — reuse existing manager but refresh
-            # its task_info so per-session knobs (e.g. UI's
-            # include_robotis_license checkbox) flipped between
-            # episodes are picked up on the next save_robotis_metadata.
-            existing.update_task_info(task_info)
-            return existing
+        if (target is not None and robot_type == self._robot_type
+                and getattr(target, '_save_repo_name', None) == save_repo_name):
+            # Keep pending metadata frozen; refresh settings only between episodes.
+            if target.saved_subtask_indices_for_full_episode():
+                old = target._task_info
+                if (old.task_num, old.task_name, list(old.task_instruction), list(old.subtask_instruction)) != (
+                        task_info.task_num, task_info.task_name, list(task_info.task_instruction), list(task_info.subtask_instruction)):
+                    raise ValueError('Finish or discard this pending episode before changing task settings')
+            else:
+                target.update_task_info(task_info)
+            with self._session_lock:
+                self._data_manager = target
+                self._robot_type = robot_type
+            return target
+
+        if target is not None and (
+                target.get_status() != 'idle'
+                or target.saved_subtask_indices_for_full_episode()):
+            raise ValueError('Save or Discard the pending episode before changing recording folders')
 
         candidate = DataManager(
             save_root_path=self.DEFAULT_SAVE_ROOT_PATH,
             robot_type=robot_type,
             task_info=task_info,
         )
-        if (existing is None
-                or getattr(existing, '_save_repo_name', None)
-                != candidate._save_repo_name):
-            with self._session_lock:
-                self._data_manager = candidate
-            self._node.get_logger().info(
-                f'DataManager initialised: repo={candidate._save_repo_name} '
-                f'robot_type={robot_type}')
-            return candidate
-        existing.update_task_info(task_info)
-        return existing
+        with self._session_lock:
+            self._data_manager = candidate
+            self._robot_type = robot_type
+        self._node.get_logger().info(
+            f'DataManager selected: repo={candidate._save_repo_name} robot_type={robot_type}')
+        return candidate
 
     def _clear_data_manager(self) -> None:
         with self._session_lock:
@@ -366,7 +404,9 @@ class RecordingService:
             robot_type = self._robot_type
         if dm is not None:
             try:
-                status: RecordingStatus = dm.get_current_record_status()
+                status: RecordingStatus = (dm.get_current_record_status(include_system_metrics=False)
+                                           if getattr(self, '_inference', False)
+                                           else dm.get_current_record_status())
             except Exception as exc:  # noqa: BLE001
                 self._node.get_logger().warn(
                     f'DataManager.get_current_record_status() raised: {exc}')
@@ -378,13 +418,14 @@ class RecordingService:
             # state machines (taskSlice / RecordPhase).
             status = RecordingStatus()
             status.record_phase = RecordingStatus.READY
-            status.used_cpu = float(self._cpu_checker.get_cpu_usage())
-            ram_total, ram_used = RAMChecker.get_ram_gb()
-            status.used_ram_size = float(ram_used)
-            status.total_ram_size = float(ram_total)
-            total_storage, used_storage = StorageChecker.get_storage_gb('/')
-            status.used_storage_size = float(used_storage)
-            status.total_storage_size = float(total_storage)
+            if not getattr(self, '_inference', False):
+                status.used_cpu = float(self._cpu_checker.get_cpu_usage())
+                ram_total, ram_used = RAMChecker.get_ram_gb()
+                status.used_ram_size = float(ram_used)
+                status.total_ram_size = float(ram_total)
+                total_storage, used_storage = StorageChecker.get_storage_gb('/')
+                status.used_storage_size = float(used_storage)
+                status.total_storage_size = float(total_storage)
         if robot_type:
             status.robot_type = robot_type
         if self._video_recorder is not None and hasattr(status, 'recording_warnings'):
@@ -487,6 +528,12 @@ class RecordingService:
         Req = RecordingCommand.Request
 
         try:
+            # Endpoints own disjoint writers and folders, never a selected
+            # global session. A stale UI must not operate the inference writer.
+            if cmd != Req.REFRESH_TOPICS:
+                origin = bool(getattr(request.task_info, 'record_inference_mode', False))
+                if origin != getattr(self, '_inference', False):
+                    raise ValueError('Recording origin does not match this service')
             if cmd == Req.REFRESH_TOPICS:
                 return self._do_refresh_topics(request, response)
             if cmd == Req.SET_TASK_INFO:
@@ -552,6 +599,11 @@ class RecordingService:
                     else 'Cannot change robot or topics while recording'
                 )
                 return response
+            if request.robot_type and request.robot_type != self._robot_type:
+                if self._finish_episode_in_progress() or (manager is not None and (
+                        manager.get_status() != 'idle' or manager.saved_subtask_indices_for_full_episode())):
+                    raise ValueError('Finish or discard this recording session before changing robot')
+                self._data_manager = None
         if not self._rosbag.is_available():
             response.success = False
             response.message = 'rosbag_recorder service unavailable'
@@ -621,6 +673,7 @@ class RecordingService:
                 self._video_recorder = VideoRecorder(
                     node=self._node, cameras=image_topics,
                     callback_group=getattr(self._node, 'io_callback_group', None),
+                    camera_source=self._camera_source,
                 )
         else:
             try:

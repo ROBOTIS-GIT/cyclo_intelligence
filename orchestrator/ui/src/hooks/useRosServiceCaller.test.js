@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { configureStore } from '@reduxjs/toolkit';
 import { Provider } from 'react-redux';
-import taskReducer, { setInferenceTaskInfo, setRecordTaskInfo } from '../features/tasks/taskSlice';
+import taskReducer, { setInferenceTaskInfo, setRecordTaskInfo, setRecordStatus } from '../features/tasks/taskSlice';
 import rosConnectionManager from '../utils/rosConnectionManager';
 import {
   buildInitialPoseSyncTaskInfo,
@@ -98,6 +98,27 @@ describe('pose command connection lifetime', () => {
     await request;
   });
 
+  test.each(['stop_segment', 'finish', 'discard_episode', 'discard_segment'])(
+    '%s always targets manual recording regardless of the inference checkbox', async (command) => {
+      const hook = setup('record');
+      for (const origin of ['manual', 'inference', 'manual']) {
+        act(() => {
+          store.dispatch(setInferenceTaskInfo({ recordInferenceMode: origin !== 'inference' }));
+          store.dispatch(setRecordStatus({ recordingOrigin: origin }));
+        });
+        ros.callOnConnection.mockClear();
+        const request = hook.current.sendRecordCommand(command, { fullEpisodeIndex: 0 });
+        await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+        const payload = ros.callOnConnection.mock.calls[0][0];
+        expect(payload.args.task_info.tags).toContain('recording_origin:manual');
+        expect(payload.args.task_info.record_inference_mode).toBe(false);
+        expect(payload.args.task_info.tags).toContain('recording_full_episode_index:0');
+        ros.emit(payload.id, { values: { success: true } });
+        await request;
+      }
+    },
+  );
+
   test('accepts a response from the original live connection', async () => {
     const hook = setup();
     const request = hook.current.sendRobotPoseCommand(1, 'test_robot');
@@ -107,6 +128,30 @@ describe('pose command connection lifetime', () => {
     await expect(request).resolves.toEqual(expect.objectContaining({ success: true }));
     expect(ros.listenerCount('close')).toBe(0);
   });
+
+  test.each(['finish', 'finish_episode', 'discard_episode', 'cancel_segment'])(
+    '%s ignores a stale inference session snapshot and targets manual settings', async (command) => {
+      const hook = setup('record');
+      act(() => {
+        store.dispatch(setRecordTaskInfo({ taskNum: '42', taskName: 'manual', subtaskInstruction: ['pick', 'place'] }));
+        store.dispatch(setRecordStatus({ recordingOrigin: 'inference', taskInfo: {
+          taskNum: '43', taskName: 'inference-task', taskInstruction: ['main instruction'],
+          subtaskInstruction: [], recordInferenceMode: true,
+        } }));
+      });
+      const request = hook.current.sendRecordCommand(command, { fullEpisodeIndex: 7 });
+      await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+      const payload = ros.callOnConnection.mock.calls[0][0];
+      expect(payload.args.task_info).toMatchObject({
+        task_num: '42', task_name: 'manual',
+        subtask_instruction: ['pick', 'place'], record_inference_mode: false,
+      });
+      expect(payload.args.task_info.tags).toContain('recording_origin:manual');
+      ros.emit(payload.id, { values: { success: true } });
+      await request;
+      expect(store.getState().tasks.recordTaskInfo.taskName).toBe('manual');
+    },
+  );
 
   test('review sends an identity-checked delete instead of the bulk delete mode', async () => {
     const hook = setup();

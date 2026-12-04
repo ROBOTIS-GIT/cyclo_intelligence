@@ -19,10 +19,12 @@ import toast from 'react-hot-toast';
 import { useDispatch, useSelector } from 'react-redux';
 import ROSLIB from 'roslib';
 import { RecordPhase, InferencePhase } from '../constants/taskPhases';
+import { RECORDING_TOPICS } from '../constants/recordingTopics';
 import {
   receiveServerRecordTaskInfo,
   receiveServerInferenceTaskInfo,
   setRecordStatus,
+  setInferenceRecordingStatus,
   setInferenceStatus,
   setRobotPoseStatus,
   selectRobotType,
@@ -71,6 +73,8 @@ import {
 
 export function useRosTopicSubscription() {
   const recordingStatusTopicRef = useRef(null);
+  const inferenceRecordingTopicRef = useRef(null);
+  const inferenceRecordingExpiryRef = useRef(null);
   const inferenceStatusTopicRef = useRef(null);
   const poseStatusTopicRef = useRef(null);
   const poseStatusExpiryRef = useRef(null);
@@ -166,6 +170,9 @@ export function useRosTopicSubscription() {
 
     // Unsubscribe from all topics
     unsubscribeFromTopic(recordingStatusTopicRef, 'Recording status');
+    unsubscribeFromTopic(inferenceRecordingTopicRef, 'Inference recording status');
+    clearTimeout(inferenceRecordingExpiryRef.current);
+    dispatch(setInferenceRecordingStatus({ topicReceived: false, running: false }));
     dispatch(setRecordStatus({ topicReceived: false }));
     unsubscribeFromTopic(inferenceStatusTopicRef, 'Inference status');
     unsubscribeFromTopic(poseStatusTopicRef, 'Saved pose status');
@@ -206,13 +213,31 @@ export function useRosTopicSubscription() {
       }
 
       setConnected(true);
+      inferenceRecordingTopicRef.current = new ROSLIB.Topic({
+        ros, name: RECORDING_TOPICS.inferenceStatus, messageType: 'interfaces/msg/RecordingStatus',
+      });
+      inferenceRecordingTopicRef.current.subscribe((msg) => {
+        clearTimeout(inferenceRecordingExpiryRef.current);
+        dispatch(setInferenceRecordingStatus({
+          topicReceived: true, recordPhase: msg.record_phase,
+          running: msg.record_phase === RecordPhase.RECORDING,
+          taskNum: msg.task_info?.task_num || '', taskName: msg.task_info?.task_name || '',
+          currentEpisodeNumber: msg.current_episode_number || 0,
+        }));
+        inferenceRecordingExpiryRef.current = setTimeout(() => {
+          dispatch(setInferenceRecordingStatus({ topicReceived: false, running: false }));
+        }, 3000);
+      });
       recordingStatusTopicRef.current = new ROSLIB.Topic({
         ros,
-        name: '/data/recording/status',
+        name: RECORDING_TOPICS.manualStatus,
         messageType: 'interfaces/msg/RecordingStatus',
       });
 
       recordingStatusTopicRef.current.subscribe((msg) => {
+        // Ignore an older backend's globally selected inference session.
+        // It must not change manual controls, announcements, or task settings.
+        if (msg.task_info?.record_inference_mode) return;
         const currentPhase = msg.record_phase;
         const previousPhase = previousRecordPhaseRef.current;
         const cameraTopics = buildCameraMonitorTopics(msg);
@@ -263,12 +288,17 @@ export function useRosTopicSubscription() {
           }
         }
 
+        const uiTaskInfo = hasRosTaskInfoPayload(msg.task_info)
+          ? rosTaskInfoToUiTaskInfo(msg.task_info)
+          : null;
         if (!monitorOnlyMessage) {
           dispatch(
             setRecordStatus({
               taskNum: msg.task_info?.task_num || '',
               taskName: msg.task_info?.task_name || 'idle',
               taskType: msg.task_info?.task_type || '',
+              recordingOrigin: 'manual',
+              taskInfo: uiTaskInfo,
               running: isRunning,
               recordPhase: currentPhase || 0,
               progress: Math.round(encodingProgress),
@@ -298,9 +328,6 @@ export function useRosTopicSubscription() {
 
         // Keep Record-page task information aligned with the server echo,
         // unless this browser is protecting an in-progress local draft.
-        const uiTaskInfo = hasRosTaskInfoPayload(msg.task_info)
-          ? rosTaskInfoToUiTaskInfo(msg.task_info)
-          : null;
         const currentPage = store.getState().ui.currentPage;
         const currentInferencePhase = store.getState().tasks.inferenceStatus.inferencePhase;
         const shouldApplyTaskInfo = shouldApplyServerTaskInfoToPage({
@@ -309,7 +336,7 @@ export function useRosTopicSubscription() {
           inferencePhase: currentInferencePhase,
           initialTaskInfoSynced: initialTaskInfoSyncRef.current,
         });
-        if (uiTaskInfo && shouldApplyTaskInfo) {
+        if (uiTaskInfo && shouldApplyTaskInfo && !msg.task_info?.record_inference_mode) {
           if (currentPage === PageType.HOME) {
             initialTaskInfoSyncRef.current = true;
           }
@@ -348,7 +375,7 @@ export function useRosTopicSubscription() {
 
       dataStatusTopicRef.current = new ROSLIB.Topic({
         ros,
-        name: '/data/status',
+        name: RECORDING_TOPICS.manualOperations,
         messageType: 'interfaces/msg/DataOperationStatus',
       });
 
@@ -501,7 +528,7 @@ export function useRosTopicSubscription() {
 
       actionEventTopicRef.current = new ROSLIB.Topic({
         ros,
-        name: '/task/action_event',
+        name: RECORDING_TOPICS.manualActionEvent,
         messageType: 'std_msgs/msg/String',
       });
 

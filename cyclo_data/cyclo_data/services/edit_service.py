@@ -19,6 +19,7 @@ DataEditor for the read-only /dataset/get_info path (separate service).
 """
 
 from pathlib import Path
+from contextlib import ExitStack
 
 from cyclo_data.editor.episode_editor import DataEditor
 
@@ -36,10 +37,11 @@ _MODE_NAMES = {
 class EditService:
     SERVICE_NAME = '/data/edit'
 
-    def __init__(self, node, status_publisher, recording_service):
+    def __init__(self, node, status_publisher, recording_service, inference_recording_service=None):
         self._node = node
         self._status_pub = status_publisher
         self._recording = recording_service
+        self._inference_recording = inference_recording_service
         self._editor = DataEditor()
         self._server = node.create_service(
             EditDataset,
@@ -77,7 +79,12 @@ class EditService:
 
             elif request.mode in (EditDataset.Request.DELETE, EditDataset.Request.DELETE_REVIEWED):
                 task_dir = Path(request.delete_task_dir)
-                with self._recording.edit_task(task_dir):
+                with ExitStack() as guards:
+                    guards.enter_context(self._recording.edit_task(task_dir))
+                    if getattr(self, '_inference_recording', None) is not None:
+                        # Both services share the transcode pool; lock it once.
+                        guards.enter_context(self._inference_recording.edit_task(
+                            task_dir, guard_transcoder=False))
                     guard = ({'expected_revision': request.expected_episode_revision}
                              if request.mode == EditDataset.Request.DELETE_REVIEWED else {})
                     result = self._editor.delete_rosbag_episodes(

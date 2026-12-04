@@ -131,6 +131,30 @@ describe('SegmentPanel discard episode target', () => {
     }
   );
 
+  test.each(['save', 'discard', 'escape'])(
+    '%s affects manual recording while inference is also recording', async (action) => {
+      const { store, sendRecordCommand } = renderPanel({ taskOverrides: {
+        recordStatus: {
+          recordingOrigin: 'manual', subtaskCount: 2, currentSubtaskIndex: 1,
+          savedSubtaskIndices: [0], recordPhase: RecordPhase.RECORDING, running: true,
+        },
+        inferenceRecordingStatus: { topicReceived: true, running: true, currentEpisodeNumber: 12 },
+      } });
+      expect(screen.getByText('Number of SubTasks')).toBeInTheDocument();
+      if (action === 'escape') fireEvent.keyUp(window, { key: 'Escape' });
+      else fireEvent.click(screen.getByRole('button', {
+        name: action === 'save' ? /save subtask 2/i : 'Discard Episode',
+      }));
+      await waitFor(() => expect(sendRecordCommand).toHaveBeenCalled());
+      const [command, options] = sendRecordCommand.mock.calls[0];
+      expect(command).toBe(action === 'save' ? 'finish' : action === 'discard' ? 'discard_episode' : 'cancel_segment');
+      expect(options.subtaskInstruction).toEqual(['pick', 'place']);
+      expect(store.getState().tasks.inferenceRecordingStatus).toEqual({
+        topicReceived: true, running: true, currentEpisodeNumber: 12,
+      });
+    },
+  );
+
   test.each([
     { savedSubtaskIndices: [0], subtaskCount: 2 },
     { savedSubtaskIndices: [0], subtaskCount: 0, taskNum: 'different' },

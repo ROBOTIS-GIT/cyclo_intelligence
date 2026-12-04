@@ -110,6 +110,8 @@ bool initial_pose_sync
 float64 initial_pose_sync_duration_s
 string policy_id
 string policy_parameters_json
+bool orchestrated_handoff
+string handoff_token
 """
 
 INFERENCE_COMMAND_RESPONSE_DEF = """\
@@ -132,6 +134,9 @@ int32 observed_chunk_size
 bool loaded_initial_pose_sync
 float64 loaded_initial_pose_sync_duration_s
 string runtime_error
+bool orchestrated_handoff
+string handoff_token
+bool handoff_ready
 """
 
 # --- RobotPoseCommand (interfaces/srv/RobotPoseCommand.srv) ---

@@ -69,6 +69,10 @@ class ServiceHandler:
         self._handoff_reason = ""
         self._handoff_revision = None
         self._handoff_fault_revision = None
+        self._orchestrated_handoff = False
+        self._handoff_token = ""
+        self._handoff_pending_version = None
+        self._handoff_ready = False
 
     def begin_shutdown(self) -> None:
         self._shutdown_requested.set()
@@ -395,6 +399,7 @@ class ServiceHandler:
             **self._action_steps_options(request),
         )
         self._remember_action_steps(request)
+        self._orchestrated_handoff = bool(getattr(request, "orchestrated_handoff", False))
         self._session.mark_running()
         self._session.set_publish_to_robot(
             bool(getattr(request, "publish_to_robot", False))
@@ -422,6 +427,21 @@ class ServiceHandler:
             self._session.action_steps = request.action_steps
 
     def _resume(self, request):
+        token = str(getattr(request, "handoff_token", "") or "")
+        if token:
+            self.poll_handoff()
+            if not (self._orchestrated_handoff and self._handoff_pending
+                    and self._handoff_ready and token == self._handoff_token):
+                raise RuntimeError("Control handoff changed or is not ready; automatic resume rejected")
+            revision, fault_revision, _ = self._handoff_pending_version
+            syncing = self._start_loop(
+                publish_to_robot=self._session.publish_to_robot,
+                task_instruction=self._session.task_instruction,
+                expected_handoff=(revision, fault_revision),
+            )
+            self._session.mark_resumed()
+            message = "preparing" if self._runtime_state() == "preparing" else ("syncing" if syncing else "resumed")
+            return self._make_response(True, message)
         if not self._session.running:
             raise RuntimeError("not running")
         task_instruction = request.task_instruction or self._session.task_instruction
@@ -432,6 +452,7 @@ class ServiceHandler:
         )
         self._remember_action_steps(request)
         self._session.mark_resumed(task_instruction)
+        self._orchestrated_handoff = bool(getattr(request, "orchestrated_handoff", False))
         self._session.set_publish_to_robot(
             bool(getattr(request, "publish_to_robot", False))
         )
@@ -491,12 +512,16 @@ class ServiceHandler:
         return self._make_response(True, f'instruction updated: "{new_instruction}"')
 
     def _status(self):
+        self.poll_handoff()
         return self._make_response(True, self._handoff_reason or self._runtime_state())
 
     def _cancel_handoff(self):
         self._handoff_pending = False
         self._handoff_eligible = False
         self._handoff_reason = ""
+        self._handoff_token = ""
+        self._handoff_pending_version = None
+        self._handoff_ready = False
 
     def _handoff_status(self, *, started=False):
         read = getattr(self._control_loop, "handoff_status", None)
@@ -543,11 +568,20 @@ class ServiceHandler:
                 self._handoff_reason = f"Control unavailable: {status.reason or 'control continuity lost'}; START required."
             if not self._handoff_pending:
                 return
+            version = (status.revision, status.fault_revision, status.state)
+            if self._orchestrated_handoff and version != self._handoff_pending_version:
+                self._handoff_token = uuid.uuid4().hex
+                self._handoff_pending_version = version
+            self._handoff_ready = False
             self._handoff_reason = f"Waiting for model control: {status.reason or status.state}"
             if status.state != "ready":
                 return
             if self._control_loop.prediction_pending():
                 self._handoff_reason = "Waiting for the previous prediction to finish."
+                return
+            if self._orchestrated_handoff:
+                self._handoff_ready = True
+                self._handoff_reason = "Preparing to resume inference..."
                 return
             try:
                 self._start_loop(publish_to_robot=session.publish_to_robot,
@@ -742,4 +776,7 @@ class ServiceHandler:
                 self._session.initial_pose_sync_duration_s
             ),
             runtime_error=str(self._session.error or ""),
+            orchestrated_handoff=self._orchestrated_handoff,
+            handoff_token=self._handoff_token,
+            handoff_ready=self._handoff_ready,
         )

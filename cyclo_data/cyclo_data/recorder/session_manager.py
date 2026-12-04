@@ -250,7 +250,8 @@ class DataManager:
 
         task_num = getattr(task_info, 'task_num', '') or ''
         task_name = getattr(task_info, 'task_name', '') or ''
-        return f'Task_{task_num}_{task_name}_MCAP'
+        suffix = '_inference' if getattr(task_info, 'record_inference_mode', False) else ''
+        return f'Task_{task_num}_{task_name}{suffix}_MCAP'
 
     @staticmethod
     def _read_episode_info(episode_dir: Path) -> dict:
@@ -1631,7 +1632,7 @@ class DataManager:
         # Legacy: return self._task_info.record_rosbag2
         return True
 
-    def get_current_record_status(self):
+    def get_current_record_status(self, *, include_system_metrics=True):
         current_status = RecordingStatus()
         current_status.robot_type = self._robot_type
         current_status.task_info = self._task_info
@@ -1678,15 +1679,14 @@ class DataManager:
                 self.saved_subtask_indices_for_full_episode(full_episode_index)
             )
 
-        total_storage, used_storage = StorageChecker.get_storage_gb('/')
-        current_status.used_storage_size = float(used_storage)
-        current_status.total_storage_size = float(total_storage)
-
-        current_status.used_cpu = float(self._cpu_checker.get_cpu_usage())
-
-        ram_total, ram_used = RAMChecker.get_ram_gb()
-        current_status.used_ram_size = float(ram_used)
-        current_status.total_ram_size = float(ram_total)
+        if include_system_metrics:
+            total_storage, used_storage = StorageChecker.get_storage_gb('/')
+            current_status.used_storage_size = float(used_storage)
+            current_status.total_storage_size = float(total_storage)
+            current_status.used_cpu = float(self._cpu_checker.get_cpu_usage())
+            ram_total, ram_used = RAMChecker.get_ram_gb()
+            current_status.used_ram_size = float(ram_used)
+            current_status.total_ram_size = float(ram_total)
         if not self._single_task:
             current_status.current_scenario_number = scenario_number
 

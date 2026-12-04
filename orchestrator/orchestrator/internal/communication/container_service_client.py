@@ -124,6 +124,7 @@ class ServiceResponse:
             'observed_chunk_size',
             'loaded_initial_pose_sync', 'loaded_initial_pose_sync_duration_s',
             'runtime_error',
+            'orchestrated_handoff', 'handoff_token', 'handoff_ready',
         ]:
             if hasattr(response, attr):
                 data[attr] = getattr(response, attr)
@@ -406,6 +407,8 @@ class ContainerServiceClient:
         policy_parameters_json: str = "",
         timeout_sec: Optional[float] = None,
         action_steps: Optional[int] = None,
+        orchestrated_handoff: bool = False,
+        handoff_token: str = "",
     ) -> ServiceResponse:
         """Call /policy/inference_command (InferenceCommand.srv).
 
@@ -428,6 +431,11 @@ class ContainerServiceClient:
         """
         request = InferenceCommand.Request()
         request.command = int(command)
+        if orchestrated_handoff or handoff_token:
+            if not hasattr(request, 'orchestrated_handoff'):
+                raise RuntimeError('Rebuild interfaces and restart Cyclo before coordinated handoff')
+            request.orchestrated_handoff = orchestrated_handoff
+            request.handoff_token = handoff_token
         request.model_path = model_path
         request.embodiment_tag = embodiment_tag
         request.robot_type = robot_type

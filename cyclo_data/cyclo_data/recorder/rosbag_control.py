@@ -28,11 +28,12 @@ from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
 from rclpy.node import Node
 from rosbag_recorder.srv import SendCommand
 from std_msgs.msg import String
+from shared.recording_contract import MANUAL_RECORDING
 
 
 _DEFAULT_REQUEST_TIMEOUT_SEC = 5.0
 _STOP_REQUEST_TIMEOUT_SEC = 30.0
-# Leave cleanup headroom before ROS launch's default five-second SIGTERM escalation.
+# Each recorder has a bounded wait; launch allows headroom for both and local cleanup.
 _SHUTDOWN_REQUEST_TIMEOUT_SEC = 3.0
 _SERVICE_WAIT_TIMEOUT_SEC = 3.0
 _PUB_QOS_SIZE = 10
@@ -40,12 +41,15 @@ _PUB_QOS_SIZE = 10
 
 class RosbagControl:
 
-    ROSBAG_SERVICE_NAME = '/rosbag_recorder/send_command'
-    ACTION_EVENT_TOPIC = '/task/action_event'
+    ROSBAG_SERVICE_NAME = MANUAL_RECORDING.bag_service
+    ACTION_EVENT_TOPIC = MANUAL_RECORDING.action_event
 
-    def __init__(self, node: Node, callback_group: Optional[CallbackGroup] = None):
+    def __init__(self, node: Node, callback_group: Optional[CallbackGroup] = None,
+                 *, service_name=None, action_event_topic=None):
         self._node = node
         self._cb_group = callback_group or ReentrantCallbackGroup()
+        self.ROSBAG_SERVICE_NAME = service_name or self.ROSBAG_SERVICE_NAME
+        self.ACTION_EVENT_TOPIC = action_event_topic or self.ACTION_EVENT_TOPIC
 
         self._send_command_client = node.create_client(
             SendCommand,
