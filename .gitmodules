@@ -1,6 +1,7 @@
 [submodule "cyclo_brain/policy/lerobot/lerobot"]
 	path = cyclo_brain/policy/lerobot/lerobot
 	url = https://github.com/ROBOTIS-GIT/lerobot-cyclo.git
+	branch = main
 [submodule "cyclo_brain/policy/groot/Isaac-GR00T"]
 	path = cyclo_brain/policy/groot/Isaac-GR00T
 	url = https://github.com/ROBOTIS-GIT/Isaac-GR00T-n1.7.git
