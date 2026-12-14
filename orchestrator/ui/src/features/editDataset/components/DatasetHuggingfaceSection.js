@@ -32,6 +32,7 @@ import useWorkspaceMount from '../../../hooks/useWorkspaceMount';
 import FileBrowserModal from '../../../components/FileBrowserModal';
 import TokenInputPopup from '../../../components/TokenInputPopup';
 import SectionSelector from './SectionSelector';
+import ModelDownloadProgress from './ModelDownloadProgress';
 import { DEFAULT_PATHS, HF_ENDPOINT_PRESETS } from '../../../constants/paths';
 import HFStatus from '../../../constants/HFStatus';
 import { mapWorkspacePathToHost } from '../../../utils/workspacePath';
@@ -210,7 +211,8 @@ const HuggingfaceSection = () => {
 
   const [showHfDownloadDirBrowserModal, setShowHfDownloadDirBrowserModal] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadPending, setDownloadPending] = useState(false);
+  const isDownloading = downloadPending || hfStatus === HFStatus.DOWNLOADING;
   const [showHfLocalDirBrowserModal, setShowHfLocalDirBrowserModal] = useState(false);
   const [userIdList, setUserIdList] = useState([]);
   const [showTokenPopup, setShowTokenPopup] = useState(false);
@@ -570,7 +572,7 @@ const HuggingfaceSection = () => {
         return;
       }
 
-      setIsDownloading(true);
+      setDownloadPending(true);
       try {
         const repoId = resolveFullRepoId(hfRepoIdDownload);
         if (!repoId.includes('/')) {
@@ -578,7 +580,7 @@ const HuggingfaceSection = () => {
             'No HuggingFace user ID is selected. Either pick one from the dropdown ' +
               'or type the full owner/name (e.g. my-org/my-dataset).'
           );
-          setIsDownloading(false);
+          setDownloadPending(false);
           return;
         }
         const result = await controlHfServer(
@@ -595,7 +597,7 @@ const HuggingfaceSection = () => {
         console.error(`Error downloading ${downloadType}:`, error);
         toast.error(`Failed to download ${downloadType}: ${error.message}`);
       } finally {
-        setIsDownloading(false);
+        setDownloadPending(false);
       }
     },
     cancelOperation: async () => {
@@ -669,10 +671,8 @@ const HuggingfaceSection = () => {
       setIsUploading(true);
     } else if (hfStatus === HFStatus.DOWNLOADING) {
       setActiveSection(SECTION_NAME.DOWNLOAD);
-      setIsDownloading(true);
     } else {
       setIsUploading(false);
-      setIsDownloading(false);
     }
   }, [hfStatus]);
 
@@ -1281,6 +1281,7 @@ const HuggingfaceSection = () => {
                     )}
                   </div>
                 </div>
+                {isDownloading && <ModelDownloadProgress />}
               </div>
             </div>
           )}

@@ -45,6 +45,7 @@ import {
 import {
   setHFStatus,
   setDownloadStatus,
+  setModelDownloadProgress,
   setHFUserId,
   setHFRepoIdUpload,
   setHFRepoIdDownload,
@@ -80,6 +81,7 @@ export function useRosTopicSubscription() {
   const previousRecordPhaseRef = useRef(null);
   const hasSeenRecordPhaseRef = useRef(false);
   const hfStatusTopicRef = useRef(null);
+  const hfProgressTopicRef = useRef(null);
   const actionEventTopicRef = useRef(null);
   const recordingMonitorTopicRef = useRef(null);
   const joystickModeTopicRef = useRef(null);
@@ -225,6 +227,7 @@ export function useRosTopicSubscription() {
     unsubscribeFromTopic(heartbeatTopicRef, 'Heartbeat');
     unsubscribeFromTopic(trainingStatusTopicRef, 'Training status');
     unsubscribeFromTopic(hfStatusTopicRef, 'HF status');
+    unsubscribeFromTopic(hfProgressTopicRef, 'HF download progress');
     unsubscribeFromTopic(actionEventTopicRef, 'Action event');
     unsubscribeFromTopic(recordingMonitorTopicRef, 'Recording monitor');
     unsubscribeFromTopic(joystickModeTopicRef, 'Joystick mode');
@@ -742,6 +745,7 @@ export function useRosTopicSubscription() {
         } else if (operation === 'download') {
           dispatch(
             setDownloadStatus({
+              repoId,
               current: progressCurrent,
               total: progressTotal,
               percentage: progressPercentage.toFixed(2),
@@ -762,6 +766,14 @@ export function useRosTopicSubscription() {
         }
       });
 
+      hfProgressTopicRef.current = new ROSLIB.Topic({
+        ros,
+        name: '/huggingface/download_progress',
+        messageType: 'interfaces/msg/HFDownloadProgress',
+      });
+      hfProgressTopicRef.current.subscribe((msg) => {
+        dispatch(setModelDownloadProgress({ ...msg }));
+      });
       console.log('HF status subscription established');
     } catch (error) {
       console.error('Failed to subscribe to HF status topic:', error);

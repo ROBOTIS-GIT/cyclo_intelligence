@@ -34,6 +34,7 @@ import yaml
 from interfaces.msg import RecordingStatus
 from shared.inference_recording import RECORDING_ROOT, allocate_folder, folder_name
 from cyclo_data.converter.orchestrator import DataConverter
+from cyclo_data.hub.download_progress import ModelDownloadProgress
 from cyclo_data.hub.progress_tracker import (
     HuggingFaceLogCapture,
     HuggingFaceProgressTqdm,
@@ -1799,6 +1800,14 @@ class DataManager:
             '--repo-type', repo_type,
             '--local-dir', str(save_dir),
         ]
+        progress = None
+        if repo_type == 'model' and DataManager._progress_queue is not None:
+            progress = ModelDownloadProgress.prepare(
+                repo_id, save_dir, endpoint, token, DataManager._progress_queue)
+            if progress:
+                # Keep the download and the size estimate on the same revision.
+                cmd.extend(['--revision', progress.revision])
+                progress.publish()
         print(
             f'Starting download of {repo_id} ({repo_type}) from '
             f'{endpoint or "<default endpoint>"} via hf CLI'
@@ -1886,7 +1895,11 @@ class DataManager:
                     line = ansi_re.sub('', raw.decode('utf-8', errors='replace')).strip()
                     if not line:
                         continue
+                    if progress:
+                        progress.read_line(line)
                     print(f'[hf cli] {line}')
+                if progress:
+                    progress.publish()
         finally:
             try:
                 os.close(master_fd)

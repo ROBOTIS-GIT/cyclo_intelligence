@@ -1,7 +1,9 @@
 import { configureStore } from '@reduxjs/toolkit';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Provider } from 'react-redux';
-import editDatasetReducer from '../editDatasetSlice';
+import editDatasetReducer, {
+  setDownloadStatus, setHFStatus, setModelDownloadProgress,
+} from '../editDatasetSlice';
 import HuggingfaceSection from './DatasetHuggingfaceSection';
 
 const mockControlHfServer = jest.fn();
@@ -57,6 +59,7 @@ async function showSection(section) {
   fireEvent.click(screen.getByRole('button', { name: `Switch to ${section} section` }));
   fireEvent.click(screen.getByRole('radio', { name: 'Model' }));
   fireEvent.click(screen.getByRole('radio', { name: 'RLDX' }));
+  return store;
 }
 
 test('RLDX upload browses its checkpoint root and sends the selected folder as a model', async () => {
@@ -135,4 +138,35 @@ test.each(['upload', 'download'])('LingBot-VLA %s uses its own model root', asyn
     operation === 'upload' ? '/workspace/model/lingbot_vla/owner/checkpoint' : '/workspace/model/lingbot_vla',
     endpoint
   ));
+});
+
+test('model progress follows the active repository and resets after cancellation', async () => {
+  const store = await showSection('download');
+  const details = {
+    repo_id: 'owner/checkpoint', downloaded_bytes: 7.73e9, total_bytes: 16e9,
+    percentage: 48.31, bytes_per_second: 45.2e6, eta_seconds: 183,
+  };
+  act(() => {
+    store.dispatch(setHFStatus('Downloading'));
+    store.dispatch(setDownloadStatus({ repoId: 'owner/checkpoint' }));
+    store.dispatch(setModelDownloadProgress({ ...details, repo_id: 'other/model' }));
+  });
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+  expect(screen.getByText(/Downloading/)).toBeInTheDocument();
+  act(() => store.dispatch(setModelDownloadProgress(details)));
+  const bar = screen.getByRole('progressbar', { name: 'Model download progress' });
+  expect(bar).toHaveAttribute('aria-valuenow', '48.31');
+  expect(bar.firstElementChild).toHaveStyle({ width: '48.31%' });
+  expect(screen.getByText('48.3%')).toBeInTheDocument();
+  expect(screen.getByText('7.73 / 16.00 GB')).toBeInTheDocument();
+  expect(screen.getByText('45.2 MB/s')).toBeInTheDocument();
+  expect(screen.getByText('ETA 03:03')).toBeInTheDocument();
+  act(() => store.dispatch(setModelDownloadProgress({ ...details, eta_seconds: -1 })));
+  expect(screen.getByText('ETA Calculating…')).toBeInTheDocument();
+  act(() => {
+    store.dispatch(setHFStatus('Idle'));
+    store.dispatch(setModelDownloadProgress(details));
+    store.dispatch(setHFStatus('Downloading'));
+  });
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
 });

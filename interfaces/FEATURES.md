@@ -190,6 +190,17 @@ HuggingFace operation status.
 
 ---
 
+### HFDownloadProgress
+**File**: `msg/HFDownloadProgress.msg`
+
+Optional model progress on `/huggingface/download_progress` during a download.
+`downloaded_bytes` and `total_bytes` count model file bytes, including cached
+files. `bytes_per_second` measures recent reconstruction speed. An
+`eta_seconds` value of -1 means no estimate is available.
+`/huggingface/status` remains authoritative for completion and cancellation.
+
+---
+
 ### BrowserItem
 **File**: `msg/BrowserItem.msg`
 
