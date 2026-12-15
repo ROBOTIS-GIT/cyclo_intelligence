@@ -1787,6 +1787,7 @@ class DataManager:
         import select
         import signal
         import subprocess
+        import termios
 
         if local_dir:
             save_dir = Path(local_dir) / repo_id
@@ -1847,6 +1848,10 @@ class DataManager:
 
         master_fd, slave_fd = pty.openpty()
         try:
+            if progress:
+                # New PTYs have zero rows and columns. The Hub CLI can hide
+                # its progress bars when there is no space to render them.
+                termios.tcsetwinsize(slave_fd, (24, 120))
             proc = subprocess.Popen(
                 cmd,
                 stdout=slave_fd,

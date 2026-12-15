@@ -876,3 +876,28 @@ def test_upload_api_and_progress(monkeypatch, tmp_path, repo_type, legacy):
     getattr(api, method).assert_called_once_with(
         repo_id='owner/test', repo_type=repo_type, folder_path=tmp_path, **extra)
     assert api.create_tag.called == (repo_type == 'dataset')
+def test_download_cli_initializes_terminal_size_when_tracking(tmp_path, monkeypatch):
+    from subprocess import Popen
+    from termios import tcgetwinsize
+    from unittest.mock import Mock, patch
+
+    from cyclo_data.hub.transfer_progress import TransferProgress
+
+    tracker = Mock(revision='1' * 40)
+    monkeypatch.setattr(DataManager, '_progress_queue', object())
+    child = Mock(spec=Popen)
+    child.poll.return_value = child.wait.return_value = 0
+
+    def launch(command, *, stdout, **kwargs):
+        assert command[-2:] == ['--revision', tracker.revision]
+        assert all(tcgetwinsize(stdout))
+        return child
+
+    with (
+        patch.object(TransferProgress, 'for_download', return_value=tracker),
+        patch('subprocess.Popen', side_effect=launch) as start,
+    ):
+        result = DataManager.download_huggingface_repo('owner/repo', local_dir=tmp_path)
+
+    assert result == str(tmp_path / 'owner/repo')
+    start.assert_called_once()
