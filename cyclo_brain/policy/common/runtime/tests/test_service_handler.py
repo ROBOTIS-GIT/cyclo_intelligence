@@ -146,6 +146,9 @@ def make_response(
     loaded_initial_pose_sync=False,
     loaded_initial_pose_sync_duration_s=5.0,
     runtime_error="",
+    orchestrated_handoff=False,
+    handoff_token="",
+    handoff_ready=False,
 ):
     return SimpleNamespace(
         success=success,
@@ -167,6 +170,9 @@ def make_response(
         loaded_initial_pose_sync=loaded_initial_pose_sync,
         loaded_initial_pose_sync_duration_s=loaded_initial_pose_sync_duration_s,
         runtime_error=runtime_error,
+        orchestrated_handoff=orchestrated_handoff,
+        handoff_token=handoff_token,
+        handoff_ready=handoff_ready,
     )
 
 

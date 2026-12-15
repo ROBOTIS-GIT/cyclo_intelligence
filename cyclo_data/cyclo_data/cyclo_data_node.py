@@ -25,14 +25,16 @@ from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 
 from interfaces.msg import DataOperationStatus
+from shared.recording_contract import MANUAL_RECORDING, INFERENCE_RECORDING
 
 from cyclo_data.services.conversion_service import ConversionService
 from cyclo_data.services.edit_service import EditService
 from cyclo_data.services.hub_service import HubService
 from cyclo_data.services.recording_service import RecordingService
+from cyclo_data.recorder.transcoder import TranscodeWorker
 
 
-STATUS_TOPIC = '/data/status'
+STATUS_TOPIC = MANUAL_RECORDING.operations
 
 
 class CycloDataNode(Node):
@@ -52,10 +54,18 @@ class CycloDataNode(Node):
             DataOperationStatus, STATUS_TOPIC, 10)
 
         # Services — each advertises under /data/<name> and logs on startup.
-        self._recording = RecordingService(self, self._status_publisher)
+        self._transcoder = TranscodeWorker(logger=self.get_logger())
+        self._recording = RecordingService(
+            self, self._status_publisher, transcoder=self._transcoder)
+        inference_operations = self.create_publisher(
+            DataOperationStatus, INFERENCE_RECORDING.operations, 10)
+        self._inference_recording = RecordingService(
+            self, inference_operations, inference=True, transcoder=self._transcoder,
+            peer=self._recording)
         self._conversion = ConversionService(self, self._status_publisher)
         self._hub = HubService(self, self._status_publisher)
-        self._edit = EditService(self, self._status_publisher, self._recording)
+        self._edit = EditService(
+            self, self._status_publisher, self._recording, self._inference_recording)
 
         # Resume any background transcodes that were interrupted by the
         # previous service exit. Done after services are advertised so a
@@ -122,11 +132,15 @@ def main(args=None):
             if node is not None:
                 # RecordingService serializes against in-flight commands. Its
                 # bounded STOP can still receive callbacks on the live executor.
-                for service in (node._recording, node._hub, node._conversion):
+                for service in (node._recording, node._inference_recording, node._hub, node._conversion):
                     try:
                         service.shutdown()
                     except Exception as exc:
                         errors.append(exc)
+                try:
+                    node._transcoder.shutdown(wait=False)
+                except Exception as exc:
+                    errors.append(exc)
             stop_spinning.set()
             if spin_thread_started:
                 spin_thread.join()

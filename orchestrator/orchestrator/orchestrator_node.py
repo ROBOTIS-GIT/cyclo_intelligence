@@ -18,11 +18,13 @@
 
 from datetime import datetime
 from copy import deepcopy
+from contextlib import contextmanager
 import glob
 import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import threading
 import time
 import traceback
@@ -59,8 +61,9 @@ from interfaces.srv import (
 
 from orchestrator.internal.communication.communicator import Communicator
 from orchestrator.internal.communication.cyclo_data_client import CycloDataClient
-from orchestrator.internal.inference_recording import InferenceRecordingSession
+from orchestrator.internal.communication.inference_recording import InferenceRecording
 from shared.policy_catalog import execution_mode
+from shared.recording_contract import MANUAL_RECORDING
 # DataManager is imported only for its whoami_huggingface @staticmethod
 # used by set_hf_user / get_hf_user callbacks. Session-state ownership
 # lives in cyclo_data.RecordingService (Step 3 Part C2d).
@@ -128,6 +131,7 @@ class OrchestratorNode(Node):
         # when a service callback needs to call another service (e.g., FINISH
         # calling /groot/stop).
         self._service_cb_group = MutuallyExclusiveCallbackGroup()
+        self._task_cb_group = ReentrantCallbackGroup()
         self._client_cb_group = ReentrantCallbackGroup()
 
         # _state_lock protects the session-state group below:
@@ -151,9 +155,18 @@ class OrchestratorNode(Node):
         # UI service callbacks and joystick subscriptions can both forward
         # recording commands; serialize those calls without holding state_lock.
         self._recording_command_lock = threading.RLock()
-        self._inference_recording = InferenceRecordingSession()
-        self._inference_record_clear_pending = False
+        self._recording_command_depth = 0
+        self._pending_recording_command = None
+        self._recording_status_events = Queue(maxsize=32)
+        # Serialize commands within each subsystem without making an inference
+        # Stop wait for recorder I/O (or making Record wait for model loading).
+        self._inference_command_lock = threading.RLock()
+        self._conversion_command_lock = threading.RLock()
         self._loaded_inference_instruction = None
+        self._recording_task_info = None
+        self._recording_start_command = None
+        self._recording_finishing = False
+        self._recording_archive_request_id = ''
         # LOAD/START and STOP/UNLOAD must not cross in flight. The UI can send
         # Clear then Start faster than the policy container can release CUDA.
         self._inference_lifecycle_lock = threading.Lock()
@@ -259,9 +272,10 @@ class OrchestratorNode(Node):
               (PLAN §10.3 D18, supersedes REVIEW §9.4).
         """
         self._cyclo_data = CycloDataClient(self, self._client_cb_group)
+        self._inference_recording = InferenceRecording(self._cyclo_data)
         self._data_operation_status_sub = self.create_subscription(
             DataOperationStatus,
-            '/data/status',
+            MANUAL_RECORDING.operations,
             self._data_operation_status_callback,
             self.PUB_QOS_SIZE,
             callback_group=self._client_cb_group,
@@ -330,23 +344,10 @@ class OrchestratorNode(Node):
             else []
         )
         urdf_path = self.params.get('urdf_path', '') if self.params else ''
-        timeout_sec = 0.0 if command in {
-            RecordingCommand.Request.STOP,
-            RecordingCommand.Request.MOVE_TO_NEXT,
-            RecordingCommand.Request.FINISH,
-            RecordingCommand.Request.STOP_SEGMENT,
-            RecordingCommand.Request.CANCEL_SEGMENT,
-            RecordingCommand.Request.FINISH_EPISODE,
-            RecordingCommand.Request.CANCEL,
-            RecordingCommand.Request.RERECORD,
-            RecordingCommand.Request.DISCARD_EPISODE,
-        } else 5.0
-        if (command == RecordingCommand.Request.START
-                and getattr(task_info, 'task_type', '') == 'inference'):
-            # Do not abandon ownership while the recorder may still acknowledge START.
-            timeout_sec = 0.0
-        with self._recording_command_lock:
-            return self._cyclo_data.send_recording_command(
+        # Timeout never cancels remote work. Retain the receipt and reconcile it
+        # before accepting another recording command, without blocking forever.
+        with self._command_scope(self._recording_command_lock):
+            result = self._cyclo_data.send_recording_command(
                 command=command,
                 task_info=(
                     task_info if task_info is not None
@@ -356,14 +357,22 @@ class OrchestratorNode(Node):
                 topics=topics,
                 urdf_path=urdf_path,
                 segment_index=segment_index,
-                timeout_sec=timeout_sec,
+                timeout_sec=5.0,
             )
+            if getattr(result, 'outcome_unknown', False):
+                self._pending_recording_command = {
+                    'request_id': result.request_id, 'command': command,
+                    'task_info': deepcopy(task_info), 'segment_index': segment_index,
+                    'lifecycle': False,
+                }
+            return result
 
     @staticmethod
     def _task_info_record_signature(task_info: Optional[TaskInfo]):
         if task_info is None:
             return None
         return (
+            str(getattr(task_info, 'task_type', '') or ''),
             str(getattr(task_info, 'task_num', '') or ''),
             str(getattr(task_info, 'task_name', '') or ''),
             tuple(
@@ -407,20 +416,9 @@ class OrchestratorNode(Node):
         is_inference_task = getattr(task_info, 'task_type', '') == 'inference'
         if is_inference_task:
             self._validate_action_steps_edit(task_info)
-            session = getattr(self, '_inference_recording', None)
-            if session is not None:
-                with self._recording_command_lock:
-                    identity = (self.robot_type, task_info.policy_id,
-                                task_info.policy_path.strip().rstrip('/'))
-                    if self.on_recording and identity != session.identity:
-                        raise ValueError('Save or Discard recording before changing the model')
-                    session.configure(*identity)
-                    if source == 'START_INFERENCE':
-                        self._inference_record_clear_pending = False
             with self._state_lock:
                 self._last_ui_task_info = deepcopy(task_info)
                 self._prepared_inference_task_info = deepcopy(task_info)
-                # Recording helpers may modify their prepared copy in place.
                 self._inference_settings_task_info = deepcopy(task_info)
                 self._inference_task_info_revision = (
                     getattr(self, '_inference_task_info_revision', 0) + 1
@@ -428,10 +426,14 @@ class OrchestratorNode(Node):
                 self._broadcast_inference_status()
             return
 
+        task_info = deepcopy(task_info)
+        # Record settings are manual; linked starts mark only their private copy.
+        task_info.record_inference_mode = False
         next_record_signature = self._task_info_record_signature(task_info)
-        self._last_ui_task_info = task_info
-        self._prepared_record_task_info = task_info
-        if previous_record_signature != next_record_signature:
+        self._last_ui_task_info = deepcopy(task_info)
+        self._prepared_record_task_info = deepcopy(task_info)
+        if (previous_record_signature != next_record_signature
+                and getattr(self, '_recording_task_info', None) is None):
             self._trigger_record_active_segment_index = 0
             self._trigger_record_next_segment_index = 0
 
@@ -441,7 +443,8 @@ class OrchestratorNode(Node):
             return
 
         task_name = f'{self.robot_type}_{task_info.task_name}'
-        if getattr(self, '_current_task_name', None) != task_name:
+        if (getattr(self, '_current_task_name', None) != task_name
+                and not self.on_inference):
             self.get_logger().info(
                 f'{source}: initialising task config (task={task_name})')
             self.init_robot_control_parameters_from_user_task(task_info)
@@ -528,84 +531,270 @@ class OrchestratorNode(Node):
 
         return next(iter(robot_types.keys())), ''
 
-    def _get_inference_record_task_info(self) -> Optional[TaskInfo]:
-        task_info = self._prepared_inference_task_info
-        if task_info is None:
-            task_info = self._last_ui_task_info
-        if task_info is None:
-            return None
-        task_info = self._copy_task_info(task_info)
-        task_info.task_type = 'inference'
-        task_info.subtask_instruction = []
-        task_info.record_inference_mode = True
-        task_info.policy_id = self._loaded_inference_policy_id
-        task_info.policy_path = self._loaded_inference_policy_path
-        if self._loaded_inference_instruction is None:
-            return None
-        task_info.task_instruction = [self._loaded_inference_instruction]
-        return task_info
-
-    def _select_inference_record_folder(self, session_id):
-        with self._recording_command_lock:
-            with self._state_lock:
-                if self.on_recording:
-                    raise ValueError('Save or Discard recording before selecting a folder')
-                if not self.robot_type:
-                    raise ValueError('Select a robot first')
-            self._inference_recording.select(session_id, self.robot_type)
-            with self._state_lock:
-                self._broadcast_inference_status()
-
     def _command_inference_recording(self, command):
-        with self._recording_command_lock:
-            with self._state_lock:
-                snapshot = dict(self._inference_status_snapshot)
-                active = self.on_recording
-                task_info = (
-                    self._get_inference_record_task_info()
-                    if command == RecordingCommand.Request.START
-                    else getattr(self, '_active_inference_record_task_info', None)
-                )
+        """Legacy command IDs use the Record task, never a separate model folder."""
+        with self._command_scope(self._recording_command_lock):
+            task_info = None
+            segment_index = 0
             if command == RecordingCommand.Request.START:
-                if (active or self._inference_record_clear_pending
-                        or not snapshot.get('status_known')
-                        or snapshot.get('runtime_state') != 'running'
-                        or not snapshot.get('publish_to_robot')):
-                    raise ValueError('Record requires running Real Robot Deploy and no active recording')
+                task_info = getattr(self, '_prepared_record_task_info', None)
                 if task_info is None:
-                    raise ValueError('Start or Resume inference before recording to capture its task info')
-                self._inference_recording.configure(
-                    self.robot_type, task_info.policy_id, task_info.policy_path)
-                task_info.task_num = self._inference_recording.prepare(self.robot_type)
-                task_info.task_name = 'inference'
-                self._active_inference_record_task_info = deepcopy(task_info)
-                with self._state_lock:
-                    self._broadcast_inference_status()
+                    raise ValueError('Prepare the Record session first')
+                command = RecordingCommand.Request.START_SEGMENT
+                segment_index = getattr(self, '_trigger_record_next_segment_index', 0)
+            return self._command_recording(command, task_info, segment_index)
+
+    def _inference_recording_task(self):
+        task = getattr(self, '_prepared_record_task_info', None)
+        if task is None or not task.task_num.strip():
+            raise ValueError('Complete the task number in Record, or uncheck Record')
+        task = deepcopy(task)
+        task.record_inference_mode = True
+        task.subtask_instruction = []
+        return task
+
+    def _validate_linked_recording(self):
+        # Manual recording/saving never blocks the independent inference writer.
+        self._inference_recording_task()
+        if not self.robot_type or self.communicator is None:
+            raise ValueError('Select a robot and prepare the Record session')
+
+    @contextmanager
+    def _record_with_start(self, client, enabled, stop_generation):
+        """Start the inference-only writer immediately before START/RESUME."""
+        if not enabled:
+            yield
+            return
+
+        def check_session():
+            with self._state_lock:
+                if (self.container_service_client is not client
+                        or getattr(self, '_inference_cleanup_client', None) is client
+                        or self._inference_stop_generation != stop_generation):
+                    raise ValueError('Inference Start cancelled before recording was ready')
+
+        started = False
+        attempted = False
+        try:
+            check_session()
+            self._validate_linked_recording()
+            recorder = self._inference_recording
+            attempted = recorder.owner is None
+            started = recorder.start(
+                client, self._inference_recording_task(), robot_type=self.robot_type,
+                topics=self.communicator.get_mcap_topics(),
+                urdf_path=self.params.get('urdf_path', '') if self.params else '')
+            check_session()
+            yield
+            check_session()
+        except Exception:
+            if started or attempted:
+                # A timeout is not proof that START failed. Stop before saving;
+                # retain the recording for manual recovery if Stop is unconfirmed.
+                stopped = self._pause_inference_client(client)
+                if stopped.success:
+                    self._save_linked_recording(client)
+            raise
+
+    def _save_linked_recording(self, client):
+        self._inference_recording.save(client)
+
+    def _command_recording(self, command, task_info=None, segment_index=0, *, inference_recording=False):
+        """One recording lifecycle for UI and leader commands, independent of inference."""
+        if inference_recording:
+            raise ValueError('Inference recording is controlled by Inference Start/Stop only')
+        req = RecordingCommand.Request
+        with self._command_scope(self._recording_command_lock):
+            if getattr(self, '_recording_finishing', False):
+                raise ValueError('Recording episode archive is still in progress')
+            starting = command in (req.START, req.START_SEGMENT)
+            owned_task = getattr(self, '_recording_task_info', None)
+            if starting:
+                if self.on_recording:
+                    raise ValueError('Record requires no active recording')
+                if not self.robot_type or self.communicator is None:
+                    raise ValueError('Select a robot and prepare recording first')
+                if task_info is None:
+                    raise ValueError('Configure recording task info first')
+                if task_info.task_type == 'inference':
+                    raise ValueError('Use the Record task settings to start recording')
+                owned_task = getattr(self, '_recording_task_info', None)
+                if (owned_task is not None
+                        and self._task_info_record_signature(task_info)
+                        != self._task_info_record_signature(owned_task)):
+                    raise ValueError('Save or Discard the pending episode before changing recording task')
+                task_info = deepcopy(owned_task if owned_task is not None else task_info)
+                task_info.record_inference_mode = inference_recording
             else:
-                if not active or task_info is None:
-                    raise ValueError('No active inference recording')
+                # A page change or inference Clear must not retarget Save/Discard.
+                target_tags = []
+                if (command in (req.FINISH, req.FINISH_EPISODE, req.DISCARD_EPISODE)
+                        and task_info is not None):
+                    target_tags = [tag for tag in task_info.tags
+                                   if tag.partition(':')[0].strip() in
+                                   {'recording_full_episode_index', 'full_episode_index'}]
+                    if ((target_tags or (command == req.DISCARD_EPISODE and segment_index > 0))
+                            and owned_task is not None
+                            and self._task_info_record_signature(task_info)
+                            != self._task_info_record_signature(owned_task)):
+                        raise ValueError('Recording target does not match the active recording task')
+                task_info = deepcopy(owned_task if owned_task is not None else task_info)
+                if target_tags and task_info is not None:
+                    task_info.tags = [tag for tag in task_info.tags
+                                      if tag.partition(':')[0].strip() not in
+                                      {'recording_full_episode_index', 'full_episode_index'}] + target_tags
+                if getattr(self, '_recording_start_command', None) == req.START_SEGMENT:
+                    if command in (req.STOP, req.FINISH) and not target_tags:
+                        command = req.FINISH if self.on_recording else req.FINISH_EPISODE
+                    elif command == req.CANCEL:
+                        command = req.DISCARD_EPISODE
+            if task_info is None:
+                raise ValueError('No recording session prepared')
+            if command == req.MOVE_TO_NEXT:
+                # MOVE_TO_NEXT saves the recorder's active segment; its request
+                # index is not a target (unlike STOP_SEGMENT / CANCEL_SEGMENT).
+                segment_index = getattr(self, '_trigger_record_active_segment_index', 0)
             result = self._forward_recording(
-                command, task_info=deepcopy(task_info),
-                include_topics=command == RecordingCommand.Request.START,
+                command, task_info=task_info, include_topics=starting,
+                segment_index=segment_index,
             )
-            if result.success and result.response is not None and result.response.success:
-                starting = command == RecordingCommand.Request.START
-                self._set_session_active(
-                    on_recording=starting,
-                    **({'start_time': time.perf_counter()} if starting else {}),
-                )
-                if not starting:
-                    self._active_inference_record_task_info = None
+            if getattr(result, 'outcome_unknown', False):
+                self._pending_recording_command['lifecycle'] = True
+            self._apply_recording_ack(result, command, task_info, segment_index)
             return result
 
-    def _data_operation_status_callback(self, msg: DataOperationStatus):
-        """Debug-log DataOperationStatus arrivals.
+    def _apply_recording_ack(self, result, command, task_info, segment_index):
+        req = RecordingCommand.Request
+        if not (result.success and result.response is not None and result.response.success):
+            return
+        if command in (req.START, req.START_SEGMENT):
+            self._recording_task_info = deepcopy(task_info)
+            self._recording_start_command = command
+            self._trigger_record_active_segment_index = segment_index
+            self._set_session_active(on_recording=True, start_time=time.perf_counter())
+            if self.timer_manager:
+                self.timer_manager.start(timer_name='collection')
+        elif command in (req.STOP_SEGMENT, req.MOVE_TO_NEXT, req.CANCEL_SEGMENT, req.DISCARD_SEGMENT):
+            self._set_session_active(on_recording=False)
+            if command in (req.STOP_SEGMENT, req.MOVE_TO_NEXT):
+                self._advance_trigger_record_cursor_after_save(segment_index)
+            else:
+                self._trigger_record_next_segment_index = segment_index
+        elif command == req.FINISH_EPISODE or (
+                command in (req.STOP, req.FINISH) and task_info.task_type != 'inference'):
+            self._set_session_active(on_recording=False)
+            self._recording_task_info = deepcopy(task_info)
+            # Episode targets belong to one command, not to the retained task.
+            self._recording_task_info.tags = [
+                tag for tag in self._recording_task_info.tags
+                if tag.partition(':')[0].strip() not in {'recording_full_episode_index', 'full_episode_index'}]
+            self._trigger_record_next_segment_index = self._record_trigger_total_segments()
+            self._recording_finishing = True
+            self._recording_archive_request_id = getattr(result, 'request_id', '')
+            self._apply_archive_receipt(result.response)
+        else:
+            self._set_session_active(on_recording=False)
+            self._clear_recording_owner()
 
-        Conversion progress is now published as record_phase=CONVERTING
-        on /data/recording/status by cyclo_data.ConversionService (D18,
-        plan record-zippy-sunrise). HubService publishes HFOperationStatus
-        directly. Nothing for orchestrator to relay here.
+    def _recover_recording_command(self):
+        pending = getattr(self, '_pending_recording_command', None)
+        if pending is None:
+            return
+        result = self._cyclo_data.query_recording_result(pending['request_id'])
+        if result.outcome_unknown:
+            raise ValueError(result.message)
+        if pending['lifecycle']:
+            self._apply_recording_ack(result, pending['command'], pending['task_info'], pending['segment_index'])
+        self._pending_recording_command = None
+        self._drain_recording_status()
+        # The current click may be a retry of Save. Do not interpret it as a
+        # second operation after reconciling the first operation's receipt.
+        raise ValueError(f'Previous recording command reconciled: {result.message}. Review status and retry.')
+
+    def _apply_archive_receipt(self, response):
+        state = getattr(response, 'archive_state', '')
+        if state == 'completed':
+            self._clear_recording_owner()
+        elif state == 'failed':
+            self._recording_finishing = False
+            self._recording_archive_request_id = ''
+
+    def _recover_recording_archive(self):
+        request_id = getattr(self, '_recording_archive_request_id', '')
+        if getattr(self, '_recording_finishing', False) and request_id:
+            result = self._cyclo_data.query_recording_result(request_id)
+            if not result.outcome_unknown:
+                self._apply_archive_receipt(result.response)
+
+    def _clear_recording_owner(self):
+        self._recording_task_info = None
+        self._recording_start_command = None
+        self._recording_finishing = False
+        self._recording_archive_request_id = ''
+        self._trigger_record_active_segment_index = 0
+        self._trigger_record_next_segment_index = 0
+
+    @contextmanager
+    def _command_scope(self, lock, *, blocking=True):
+        """Serialize commands; ROS ingress never waits for an occupied lock."""
+        if not lock.acquire(blocking=blocking):
+            raise ValueError('Command already in progress; retry when it completes')
+        recording = lock is self._recording_command_lock
+        try:
+            if recording:
+                if not self._recording_command_depth:
+                    self._recover_recording_command()
+                    self._recover_recording_archive()
+                self._drain_recording_status()
+                self._recording_command_depth += 1
+            try:
+                yield
+            finally:
+                if recording:
+                    self._recording_command_depth -= 1
+                    self._drain_recording_status()
+        finally:
+            lock.release()
+            if recording:
+                # A callback can enqueue between the last drain and release.
+                self._drain_recording_status()
+
+    def _drain_recording_status(self):
+        if not self._recording_command_lock.acquire(blocking=False):
+            return
+        try:
+            if self._recording_command_depth or getattr(self, '_pending_recording_command', None) is not None:
+                return
+            while True:
+                try:
+                    request_id, status = self._recording_status_events.get_nowait()
+                except Empty:
+                    return
+                if getattr(self, '_recording_finishing', False):
+                    if request_id != getattr(self, '_recording_archive_request_id', ''):
+                        continue
+                    if status == DataOperationStatus.COMPLETED:
+                        self._clear_recording_owner()
+                    elif status in (DataOperationStatus.FAILED, DataOperationStatus.CANCELLED):
+                        self._recording_finishing = False
+        finally:
+            self._recording_command_lock.release()
+
+    def _data_operation_status_callback(self, msg: DataOperationStatus):
+        """Queue terminal archive events, including events arriving before ACK.
+
+        Archive events carry the originating recording request ID. Unrelated
+        or stale completions must not release the current recording owner.
         """
+        if (msg.operation_type == DataOperationStatus.OP_RECORDING
+                and msg.stage == 'FINISH_EPISODE'
+                and msg.status in (DataOperationStatus.COMPLETED,
+                                   DataOperationStatus.FAILED, DataOperationStatus.CANCELLED)):
+            try:
+                self._recording_status_events.put_nowait((msg.job_id, msg.status))
+            except Full:
+                self.get_logger().error('Recording status queue full; archive ownership retained')
+            self._drain_recording_status()
         type_name = {
             DataOperationStatus.OP_RECORDING: 'RECORDING',
             DataOperationStatus.OP_CONVERSION: 'CONVERSION',
@@ -689,7 +878,8 @@ class OrchestratorNode(Node):
         for service_name, service_type, callback in service_definitions:
             self.create_service(
                 service_type, service_name, callback,
-                callback_group=self._service_cb_group,
+                callback_group=(self._task_cb_group if service_name == '/task/command'
+                                else self._service_cb_group),
             )
 
         self.get_logger().info('ROS services initialized successfully')
@@ -782,22 +972,17 @@ class OrchestratorNode(Node):
         self._inference_hz = inference_hz
         self._chunk_align_window_s = chunk_align_window_s
 
-        # Stop previous timer before creating a new one
-        if hasattr(self, 'timer_manager') and self.timer_manager is not None:
-            self.timer_manager.stop_all()
-
-        self.timer_manager = TimerManager(node=self)
-
-        # Inference mode runs the 100 Hz control loop inside the policy
-        # container since Step 4 §5.5 — orchestrator only registers the
-        # 'collection' joystick-pump timer here. The timer is started
-        # explicitly by START_RECORD / joystick handlers.
-        for timer_name, callback in self.timer_callback_dict.items():
-            self.timer_manager.set_timer(
-                timer_name=timer_name,
-                timer_frequency=control_hz,
-                callback_function=callback,
-            )
+        # Model execution runs in the Worker. Its initialization must not stop
+        # the independently running leader recording trigger pump.
+        with self._state_lock:
+            if self.timer_manager is None:
+                self.timer_manager = TimerManager(node=self)
+                for timer_name, callback in self.timer_callback_dict.items():
+                    self.timer_manager.set_timer(
+                        timer_name=timer_name,
+                        timer_frequency=control_hz,
+                        callback_function=callback,
+                    )
         self.get_logger().info(
             'Robot control parameters initialized '
             f'(control_hz={control_hz} inference_hz={inference_hz} '
@@ -1045,6 +1230,9 @@ class OrchestratorNode(Node):
         self._inference_stop_generation = 0
         self._inference_commands_pending = 0
         self._inference_verified_stop = None
+        self._handoff_recording_error = None
+        self._inference_record_requested = False
+        self._inference_handoff_pending = False
         self._inference_status_snapshot = dict(
             phase=InferenceStatus.READY, error='', status_known=False,
             runtime_state='unknown', model_path='', policy_id='',
@@ -1059,9 +1247,6 @@ class OrchestratorNode(Node):
         fields['inference_phase'] = fields.pop('phase')
         task_info = getattr(self, '_inference_settings_task_info', None)
         task_info = deepcopy(task_info) if task_info is not None else TaskInfo()
-        session = getattr(self, '_inference_recording', None)
-        if session is not None:
-            task_info.task_num = session.session_id
         self._inference_status_publisher.publish(InferenceStatus(
             robot_type=getattr(self, 'robot_type', '') or '', **fields,
             has_task_info=getattr(self, '_inference_settings_task_info', None) is not None,
@@ -1087,7 +1272,12 @@ class OrchestratorNode(Node):
                     with self._state_lock:
                         fast = (self._initial_pose_sync_status_active
                                 or self._initial_pose_sync_hold_pending)
-                    self._inference_status_wake.wait(0.1 if fast else 2.0)
+                        handoff_active = (
+                            self._inference_status_snapshot.get('publish_to_robot', False)
+                            and (self._inference_status_snapshot.get('runtime_state')
+                                 in {'running', 'preparing', 'syncing'}
+                                 or self._inference_handoff_pending))
+                    self._inference_status_wake.wait(0.1 if fast else (0.25 if handoff_active else 2.0))
             finally:
                 if self._inference_status_client is not None:
                     self._inference_status_client.disconnect()
@@ -1110,12 +1300,15 @@ class OrchestratorNode(Node):
                     and self._inference_status_snapshot['runtime_state'] != 'preparing'))
 
     def _poll_inference_status_once(self) -> None:
+        recorder = getattr(self, '_inference_recording', None)
+        recording_error = recorder.poll() if recorder is not None else ''
         with self._state_lock:
             if self._inference_status_busy():
                 self._broadcast_inference_status()
                 return
             generation = self._inference_status_generation
             active_client = self.container_service_client
+            stop_generation = self._inference_stop_generation
             syncing = (self._initial_pose_sync_status_active
                        or self._initial_pose_sync_hold_pending)
         try:
@@ -1157,11 +1350,65 @@ class OrchestratorNode(Node):
             else:
                 try:
                     self._apply_inference_runtime_status(result)
+                    self._inference_handoff_pending = bool(data.get('handoff_token'))
                 except Exception as exc:
                     self._inference_status_snapshot.update(
                         status_known=False, runtime_state='unknown', error=str(exc),
                     )
+                    result = None
+            if recording_error and not self._inference_status_snapshot.get('error'):
+                self._inference_status_snapshot['error'] = recording_error
             self._broadcast_inference_status()
+
+        if result is not None and active_client is not None:
+            self._coordinate_recording_handoff(active_client, data, stop_generation, generation)
+
+    def _coordinate_recording_handoff(self, client, data, stop_generation, generation):
+        """Only a Runtime-issued pending transition can authorize automatic resume."""
+        token = str(data.get('handoff_token', '') or '')
+        if not (token and data.get('orchestrated_handoff')
+                and data.get('publish_to_robot') and data.get('runtime_state') == 'paused'):
+            return
+        if not self._inference_lifecycle_lock.acquire(blocking=False):
+            return
+        try:
+            with self._state_lock:
+                if (self.container_service_client is not client
+                        or self._inference_stop_generation != stop_generation
+                        or self._inference_status_generation != generation
+                        or getattr(self, '_inference_cleanup_client', None) is client):
+                    return
+                previous = getattr(self, '_handoff_recording_error', None)
+                if previous and previous[:2] == (client, token):
+                    self._inference_status_snapshot['error'] = previous[2]
+                    self._broadcast_inference_status()
+                    return
+            self._save_linked_recording(client)
+            if not self._inference_recording.ready_for_start():
+                return
+            if not data.get('handoff_ready'):
+                return
+            with self._state_lock:
+                settings = getattr(self, '_inference_settings_task_info', None)
+                record = (bool(settings.record_inference_mode) if settings is not None
+                          else self._inference_record_requested)
+            self._resume_inference_client(
+                client, task_instruction='', publish_to_robot=True,
+                initial_pose_sync_duration_s=0, record=record,
+                handoff_token=token, expected_stop_generation=stop_generation,
+                lifecycle_locked=True,
+            )
+            self._handoff_recording_error = None
+        except Exception as exc:
+            message = f'Automatic resume paused: {exc}. Check Record and retry Start.'
+            with self._state_lock:
+                self._handoff_recording_error = (client, token, message)
+                if self.container_service_client is client:
+                    self._inference_status_snapshot['error'] = message
+                    self._broadcast_inference_status()
+            self.get_logger().error(message)
+        finally:
+            self._inference_lifecycle_lock.release()
 
     @staticmethod
     def _runtime_state_to_inference_phase(runtime_state: str) -> int:
@@ -1245,6 +1492,11 @@ class OrchestratorNode(Node):
 
         phase = self._runtime_state_to_inference_phase(runtime_state)
         error = str(result.data.get('runtime_error', '') or '')
+        if runtime_state == 'paused' and not error and getattr(result, 'success', False):
+            # The existing status field also carries non-error handoff guidance.
+            message = str(getattr(result, 'message', '') or '').strip()
+            if message.lower() not in ('', 'paused', 'loaded'):
+                error = message
         if self._initial_pose_sync_hold_pending:
             # Only the verified STOP/PAUSE path can discharge a failed hold.
             phase = InferenceStatus.SYNCING
@@ -1365,11 +1617,12 @@ class OrchestratorNode(Node):
 
     def _resume_inference_client(
         self, client, *, task_instruction, publish_to_robot,
-        initial_pose_sync_duration_s, restart_timer=False, action_steps=None,
+        initial_pose_sync_duration_s, restart_timer=False, action_steps=None, record=False,
+        handoff_token='', expected_stop_generation=None, lifecycle_locked=False,
     ):
         # LOAD and cleanup run on background threads. Do not queue a stale
         # RESUME behind their long RPCs or hold the state lock during transport.
-        if not self._inference_lifecycle_lock.acquire(blocking=False):
+        if not lifecycle_locked and not self._inference_lifecycle_lock.acquire(blocking=False):
             raise RuntimeError('Inference lifecycle operation in progress; retry when it finishes')
         try:
             def check_owner():
@@ -1380,17 +1633,32 @@ class OrchestratorNode(Node):
                     raise RuntimeError('Stop or Pause requested while RESUME was pending; RESUME cancelled')
 
             with self._state_lock:
-                stop_generation = self._inference_stop_generation
+                stop_generation = (self._inference_stop_generation if expected_stop_generation is None
+                                   else expected_stop_generation)
                 check_owner()
-            result = client.inference_command(
-                ContainerServiceClient.CMD_RESUME,
-                task_instruction=task_instruction,
-                publish_to_robot=publish_to_robot,
-                **({} if action_steps is None else {'action_steps': action_steps}),
-            )
+            with self._record_with_start(client, record and publish_to_robot, stop_generation):
+                result = client.inference_command(
+                    ContainerServiceClient.CMD_RESUME,
+                    task_instruction=task_instruction,
+                    publish_to_robot=publish_to_robot,
+                    orchestrated_handoff=publish_to_robot,
+                    handoff_token=handoff_token,
+                    **({} if action_steps is None else {'action_steps': action_steps}),
+                )
+                if (record or handoff_token) and not result.success:
+                    raise RuntimeError(result.message or 'RESUME failed')
             with self._state_lock:
                 check_owner()
                 if result.success:
+                    if not handoff_token:
+                        self._inference_record_requested = record
+                        settings = getattr(self, '_inference_settings_task_info', None)
+                        if settings is not None and settings.record_inference_mode != record:
+                            for name in ('_inference_settings_task_info', '_prepared_inference_task_info'):
+                                info = getattr(self, name, None)
+                                if info is not None:
+                                    info.record_inference_mode = record
+                            self._inference_task_info_revision += 1
                     if action_steps is not None:
                         settings = getattr(self, '_inference_settings_task_info', None)
                         if settings is not None and settings.action_steps != action_steps:
@@ -1415,7 +1683,8 @@ class OrchestratorNode(Node):
                         self._publish_inference_phase(InferenceStatus.INFERENCING)
             return result
         finally:
-            self._inference_lifecycle_lock.release()
+            if not lifecycle_locked:
+                self._inference_lifecycle_lock.release()
 
     def _stop_initial_pose_sync_for_teardown(
         self,
@@ -1657,19 +1926,52 @@ class OrchestratorNode(Node):
             self.training_timer.stop('training_status')
 
     def user_interaction_callback(self, request, response):
-        """
-        Handle user commands for recording control (simplified mode).
+        req = SendCommand.Request
+        inference_command = request.command in (
+            req.START_INFERENCE, req.STOP_INFERENCE, req.RESUME_INFERENCE,
+            req.UPDATE_INSTRUCTION, req.GET_INFERENCE_STATUS,
+        ) or (request.command in (req.FINISH, req.SET_TASK_INFO)
+              and request.task_info.task_type == 'inference')
+        if request.command == req.CONVERT_MP4:
+            lock = self._conversion_command_lock
+        else:
+            lock = self._inference_command_lock if inference_command else self._recording_command_lock
+        try:
+            with self._command_scope(lock, blocking=False):
+                return self._dispatch_user_interaction(request, response)
+        except ValueError as exc:
+            response.success = False
+            response.message = str(exc)
+            return response
 
-        Commands:
-        - START_RECORD: Initialize and start recording
-        - STOP / FINISH: Stop and save recording
-        - RERECORD: Cancel current recording (discard)
+    def _dispatch_user_interaction(self, request, response):
+        """
+        Dispatch independent recording and inference lifecycle commands.
         """
         try:
-            if request.command == SendCommand.Request.SET_INFERENCE_RECORD_FOLDER:
-                self._select_inference_record_folder(request.task_info.task_num.strip())
+            if (request.command in (SendCommand.Request.START_INFERENCE, SendCommand.Request.RESUME_INFERENCE)
+                    and getattr(request.task_info, 'record_inference_mode', False)
+                    and (getattr(self, '_loaded_inference_publish_to_robot', False)
+                         if request.command == SendCommand.Request.RESUME_INFERENCE
+                         else publish_to_robot_from_task_info(request.task_info))):
+                self._validate_linked_recording()
+            if (request.command == SendCommand.Request.FINISH
+                    and request.task_info.task_type == 'inference'):
+                with self._state_lock:
+                    client = self.container_service_client
+                if client is None:
+                    response.success = True
+                    response.message = 'No inference session active'
+                    return response
+                verified = self._prepare_active_initial_pose_sync_teardown()
+                self._teardown_inference_client(stop_verified_client=verified)
+                self._set_session_active(on_inference=False)
                 response.success = True
-                response.message = 'Recording destination selected'
+                response.message = 'Inference cleanup requested'
+                return response
+            if request.command == SendCommand.Request.SET_INFERENCE_RECORD_FOLDER:
+                response.success = False
+                response.message = 'Configure the recording destination in the Record panel'
                 return response
             inference_record_commands = {
                 SendCommand.Request.START_INFERENCE_RECORD: RecordingCommand.Request.START,
@@ -1680,6 +1982,51 @@ class OrchestratorNode(Node):
                 result = self._command_inference_recording(inference_record_commands[request.command])
                 self._apply_cyclo_data_response(result, response)
                 return response
+            recording_commands = {
+                SendCommand.Request.START_RECORD: RecordingCommand.Request.START,
+                SendCommand.Request.START_SEGMENT: RecordingCommand.Request.START_SEGMENT,
+                SendCommand.Request.STOP: RecordingCommand.Request.STOP,
+                SendCommand.Request.FINISH: RecordingCommand.Request.FINISH,
+                SendCommand.Request.MOVE_TO_NEXT: RecordingCommand.Request.MOVE_TO_NEXT,
+                SendCommand.Request.CANCEL: RecordingCommand.Request.CANCEL,
+                SendCommand.Request.RERECORD: RecordingCommand.Request.RERECORD,
+                SendCommand.Request.SKIP_TASK: RecordingCommand.Request.RERECORD,
+                SendCommand.Request.STOP_SEGMENT: RecordingCommand.Request.STOP_SEGMENT,
+                SendCommand.Request.CANCEL_SEGMENT: RecordingCommand.Request.CANCEL_SEGMENT,
+                SendCommand.Request.DISCARD_SEGMENT: RecordingCommand.Request.DISCARD_SEGMENT,
+                SendCommand.Request.FINISH_EPISODE: RecordingCommand.Request.FINISH_EPISODE,
+                SendCommand.Request.DISCARD_EPISODE: RecordingCommand.Request.DISCARD_EPISODE,
+            }
+            if request.command in recording_commands:
+                with self._command_scope(self._recording_command_lock):
+                    command = recording_commands[request.command]
+                    starting = command in (RecordingCommand.Request.START, RecordingCommand.Request.START_SEGMENT)
+                    saved_episode_command = command in (
+                        RecordingCommand.Request.DISCARD_EPISODE,
+                        RecordingCommand.Request.DISCARD_SEGMENT,
+                        RecordingCommand.Request.FINISH_EPISODE,
+                    )
+                    if starting and self.on_recording:
+                        raise ValueError('Record requires no active recording')
+                    origins = [tag.partition(':')[2] for tag in request.task_info.tags
+                               if tag.partition(':')[0] == 'recording_origin']
+                    expected = 'manual'
+                    if origins and origins != [expected]:
+                        raise ValueError('Recording session changed; review the Record panel and retry')
+                    if (not starting and not saved_episode_command and not self.on_recording
+                            and getattr(self, '_recording_task_info', None) is None):
+                        response.success = command in (RecordingCommand.Request.CANCEL, RecordingCommand.Request.RERECORD)
+                        response.message = 'No active recording to discard' if response.success else 'Not currently recording'
+                        return response
+                    if starting:
+                        if request.task_info.task_type == 'inference':
+                            raise ValueError('Use the Record task settings to start recording')
+                        self._cache_ui_task_info(request.task_info, 'START_RECORD')
+                    result = self._command_recording(
+                        command, request.task_info, int(getattr(request, 'segment_index', 0)),
+                        inference_recording=False)
+                    self._apply_cyclo_data_response(result, response)
+                    return response
             if request.command == SendCommand.Request.REFRESH_TOPICS:
                 # Forward to cyclo_data /data/recording with the topic
                 # inventory from our Communicator (Part C2d-4).
@@ -1688,10 +2035,8 @@ class OrchestratorNode(Node):
                     response.message = 'Communicator not initialized'
                     return response
                 rosbag_topics = self.communicator.get_mcap_topics()
-                cd_result = self._cyclo_data.send_recording_command(
-                    command=RecordingCommand.Request.REFRESH_TOPICS,
-                    robot_type=self.robot_type,
-                    topics=rosbag_topics,
+                cd_result = self._forward_recording(
+                    RecordingCommand.Request.REFRESH_TOPICS, include_topics=True,
                 )
                 self._apply_cyclo_data_response(cd_result, response)
                 return response
@@ -1703,6 +2048,8 @@ class OrchestratorNode(Node):
                 # Does NOT call cyclo_data START — DataManager / rosbag
                 # stay idle. The joystick's first right-press takes the
                 # not-recording branch and starts episode 0 normally.
+                if request.task_info.task_type == 'inference':
+                    raise ValueError('Prepare recording in the Record panel')
                 if self.communicator is None:
                     response.success = False
                     response.message = 'Communicator not initialized'
@@ -1726,12 +2073,10 @@ class OrchestratorNode(Node):
                 # rebuild on robot_type change; _prepare_rosbag_topics
                 # short-circuits when the set hasn't changed.
                 rosbag_topics = self.communicator.get_mcap_topics()
-                cd_result = self._cyclo_data.send_recording_command(
-                    command=RecordingCommand.Request.REFRESH_TOPICS,
-                    robot_type=self.robot_type,
-                    topics=rosbag_topics,
+                cd_result = self._forward_recording(
+                    RecordingCommand.Request.REFRESH_TOPICS, include_topics=True,
                 )
-                if cd_result.response is not None and not cd_result.response.success:
+                if not cd_result.success or cd_result.response is None or not cd_result.response.success:
                     self._apply_cyclo_data_response(cd_result, response)
                     return response
 
@@ -1742,98 +2087,17 @@ class OrchestratorNode(Node):
                 )
                 return response
 
-            elif request.command == SendCommand.Request.START_RECORD:
-                # Forwarder: orchestrator owns on_recording / timer_manager /
-                # params / task_info cache; cyclo_data owns DataManager +
-                # rosbag + action_event. We still need
-                # init_robot_control_parameters_from_user_task for the
-                # inference-side state (joint_order, control_hz, params)
-                # when the task identity changes.
-                task_info = request.task_info
-                self._last_ui_task_info = task_info
-                task_name = f'{self.robot_type}_{task_info.task_name}'
-
-                need_new_config = (
-                    getattr(self, '_current_task_name', None) != task_name
-                )
-                if need_new_config:
-                    self.get_logger().info('Initializing new recording session')
-                    self.init_robot_control_parameters_from_user_task(task_info)
-                    self._current_task_name = task_name
-                else:
-                    self.get_logger().info(
-                        f'Continuing recording session — task={task_name}')
-                if self.timer_manager:
-                    self.timer_manager.start(timer_name='collection')
-
-                if self.communicator is None:
-                    response.success = False
-                    response.message = 'Communicator not initialized'
-                    return response
-                cd_result = self._forward_recording(
-                    RecordingCommand.Request.START,
-                    task_info=task_info,
-                    include_topics=True,
-                )
-                if (cd_result.success
-                        and cd_result.response is not None
-                        and cd_result.response.success):
-                    self._set_session_active(
-                        on_recording=True,
-                        start_time=time.perf_counter(),
-                    )
-                    response.success = True
-                    response.message = cd_result.response.message or 'Recording started'
-                else:
-                    self._apply_cyclo_data_response(cd_result, response)
-
-            elif request.command == SendCommand.Request.START_SEGMENT:
-                task_info = request.task_info
-                self._last_ui_task_info = task_info
-                task_name = f'{self.robot_type}_{task_info.task_name}'
-
-                need_new_config = (
-                    getattr(self, '_current_task_name', None) != task_name
-                )
-                if need_new_config:
-                    self.get_logger().info('Initializing new recording session')
-                    self.init_robot_control_parameters_from_user_task(task_info)
-                    self._current_task_name = task_name
-                if self.timer_manager:
-                    self.timer_manager.start(timer_name='collection')
-
-                if self.communicator is None:
-                    response.success = False
-                    response.message = 'Communicator not initialized'
-                    return response
-                cd_result = self._forward_recording(
-                    RecordingCommand.Request.START_SEGMENT,
-                    task_info=task_info,
-                    include_topics=True,
-                    segment_index=int(request.segment_index),
-                )
-                if (cd_result.success
-                        and cd_result.response is not None
-                        and cd_result.response.success):
-                    self._trigger_record_active_segment_index = int(request.segment_index)
-                    self._set_session_active(
-                        on_recording=True,
-                        start_time=time.perf_counter(),
-                    )
-                    response.success = True
-                    response.message = cd_result.response.message or 'Segment started'
-                else:
-                    self._apply_cyclo_data_response(cd_result, response)
 
             elif request.command == SendCommand.Request.SET_TASK_INFO:
                 self._cache_ui_task_info(request.task_info, 'SET_TASK_INFO')
-                if request.task_info.task_type == 'inference':
+                if (request.task_info.task_type == 'inference'
+                        or getattr(self, '_recording_task_info', None) is not None):
                     response.success = True
-                    response.message = 'Inference settings saved'
+                    response.message = 'Task settings saved'
                     return response
                 cd_result = self._forward_recording(
                     RecordingCommand.Request.SET_TASK_INFO,
-                    task_info=request.task_info,
+                    task_info=self._prepared_record_task_info,
                 )
                 self._apply_cyclo_data_response(cd_result, response)
 
@@ -1843,63 +2107,6 @@ class OrchestratorNode(Node):
                     response,
                 )
 
-            elif request.command in (
-                SendCommand.Request.STOP_SEGMENT,
-                SendCommand.Request.CANCEL_SEGMENT,
-            ):
-                recording_command = (
-                    RecordingCommand.Request.STOP_SEGMENT
-                    if request.command == SendCommand.Request.STOP_SEGMENT
-                    else RecordingCommand.Request.CANCEL_SEGMENT
-                )
-                cd_result = self._forward_recording(
-                    recording_command,
-                    task_info=request.task_info,
-                    segment_index=int(request.segment_index),
-                )
-                if (cd_result.success
-                        and cd_result.response is not None
-                        and cd_result.response.success):
-                    self._set_session_active(on_recording=False)
-                    if request.command == SendCommand.Request.STOP_SEGMENT:
-                        self._advance_trigger_record_cursor_after_save(
-                            int(request.segment_index)
-                        )
-                    else:
-                        self._trigger_record_next_segment_index = int(request.segment_index)
-                self._apply_cyclo_data_response(cd_result, response)
-
-            elif request.command in (
-                SendCommand.Request.DISCARD_SEGMENT,
-                SendCommand.Request.FINISH_EPISODE,
-                SendCommand.Request.DISCARD_EPISODE,
-            ):
-                command_map = {
-                    SendCommand.Request.DISCARD_SEGMENT:
-                        RecordingCommand.Request.DISCARD_SEGMENT,
-                    SendCommand.Request.FINISH_EPISODE:
-                        RecordingCommand.Request.FINISH_EPISODE,
-                    SendCommand.Request.DISCARD_EPISODE:
-                        RecordingCommand.Request.DISCARD_EPISODE,
-                }
-                cd_result = self._forward_recording(
-                    command_map[request.command],
-                    task_info=request.task_info,
-                    segment_index=int(request.segment_index),
-                )
-                if (cd_result.success
-                        and cd_result.response is not None
-                        and cd_result.response.success):
-                    if request.command == SendCommand.Request.FINISH_EPISODE:
-                        self._trigger_record_active_segment_index = 0
-                        self._trigger_record_next_segment_index = 0
-                    elif request.command == SendCommand.Request.DISCARD_EPISODE:
-                        self._set_session_active(on_recording=False)
-                        self._trigger_record_active_segment_index = 0
-                        self._trigger_record_next_segment_index = 0
-                    elif request.command == SendCommand.Request.DISCARD_SEGMENT:
-                        self._trigger_record_next_segment_index = int(request.segment_index)
-                self._apply_cyclo_data_response(cd_result, response)
 
             elif request.command == SendCommand.Request.START_INFERENCE:
                 task_info = request.task_info
@@ -2026,6 +2233,7 @@ class OrchestratorNode(Node):
                             initial_pose_sync_duration_s=loaded_initial_pose_sync_duration_s,
                             restart_timer=True,
                             action_steps=getattr(task_info, 'action_steps', 0),
+                            record=getattr(task_info, 'record_inference_mode', False),
                         )
                         if resume_result.success:
                             needs_initial_pose_sync = (
@@ -2073,6 +2281,7 @@ class OrchestratorNode(Node):
                     new_client.connect()
                     with self._state_lock:
                         self.container_service_client = new_client
+                        stop_generation = self._inference_stop_generation
 
                     self._publish_inference_phase(InferenceStatus.LOADING)
 
@@ -2173,14 +2382,16 @@ class OrchestratorNode(Node):
                                     f'LOAD ok action_keys={action_keys}'
                                 )
 
-                                start_result = client.inference_command(
-                                    ContainerServiceClient.CMD_START,
-                                    publish_to_robot=publish_to_robot,
-                                )
+                                with self._record_with_start(client, getattr(task_info, 'record_inference_mode', False) and publish_to_robot, stop_generation):
+                                    start_result = client.inference_command(
+                                        ContainerServiceClient.CMD_START,
+                                        publish_to_robot=publish_to_robot,
+                                        orchestrated_handoff=publish_to_robot,
+                                    )
+                                    if not start_result.success:
+                                        raise RuntimeError(f'Async START failed: {start_result.message}')
                                 if not _owns_session():
                                     return
-                                if not start_result.success:
-                                    raise RuntimeError(f'Async START failed: {start_result.message}')
 
                                 with self._state_lock:
                                     if not _owns_session():
@@ -2408,6 +2619,7 @@ class OrchestratorNode(Node):
                     robot_config_path=robot_config_path,
                     source_folders=source_paths,
                     fps=conversion_fps,
+                    conversion_output_name=request.conversion_output_name,
                     convert_v21=convert_v21,
                     convert_v30=convert_v30,
                     selected_cameras=list(
@@ -2441,292 +2653,88 @@ class OrchestratorNode(Node):
                             f'(job_id={getattr(cd_response, "job_id", "")})'
                         )
 
-            else:
-                # Snapshot both flags together — the inference daemon
-                # thread flips them in pairs, so reading them
-                # independently can branch on a half-transition.
-                snapshot_on_recording, snapshot_on_inference = (
-                    self._snapshot_session_state()
-                )
-                # LOAD can fail before on_inference becomes true. Retained
-                # client ownership still requires Clear to retry STOP/UNLOAD.
+            elif request.command == SendCommand.Request.STOP_INFERENCE:
                 with self._state_lock:
-                    inference_clear_pending = (
-                        request.command == SendCommand.Request.FINISH
-                        and request.task_info.task_type == 'inference'
-                        and self.container_service_client is not None
-                    )
-                if (not snapshot_on_recording and not snapshot_on_inference
-                        and not inference_clear_pending):
-                    # Not recording — CANCEL/RERECORD have nothing to
-                    # do at idle. Do not forward a targetless CANCEL here:
-                    # a concurrent joystick/UI START could otherwise turn
-                    # this stale idle no-op into deletion of a fresh segment.
-                    if request.command in (
-                        SendCommand.Request.CANCEL,
-                        SendCommand.Request.RERECORD,
-                    ):
-                        response.success = True
-                        response.message = (
-                            'CANCEL: no active recording — nothing to discard'
+                    client = self.container_service_client
+                if client is not None:
+                    result = self._pause_inference_client(client)
+                    if result.success:
+                        self._publish_inference_phase(
+                            InferenceStatus.PAUSED,
                         )
-                    else:
-                        response.success = False
-                        response.message = 'Not currently recording'
+                        self._save_linked_recording(client)
+                    response.success = result.success
+                    response.message = result.message or 'Inference paused'
                 else:
-                    if request.command == SendCommand.Request.STOP:
-                        self.get_logger().info('Stopping and saving recording (forwarder)')
-                        cd_result = self._forward_recording(
-                            RecordingCommand.Request.STOP,
-                            task_info=request.task_info,
-                        )
-                        self._apply_cyclo_data_response(cd_result, response)
+                    self._save_linked_recording(None)
+                    response.success = True
+                    response.message = 'No inference session active; pending recording save checked'
 
-                    elif request.command == SendCommand.Request.MOVE_TO_NEXT:
-                        self.get_logger().info('Saving current episode (forwarder)')
-                        cd_result = self._forward_recording(
-                            RecordingCommand.Request.MOVE_TO_NEXT,
-                            task_info=request.task_info,
-                        )
-                        self._apply_cyclo_data_response(cd_result, response)
+            elif request.command == SendCommand.Request.RESUME_INFERENCE:
+                resume_action_steps = getattr(request.task_info, 'action_steps', -1)
+                if resume_action_steps != -1:
+                    self._validate_action_steps_edit(request.task_info)
+                    resume_action_steps = request.task_info.action_steps
+                with self._state_lock:
+                    client = self.container_service_client
+                    loaded_publish_to_robot = (
+                        self._loaded_inference_publish_to_robot
+                    )
+                    loaded_initial_pose_sync_duration_s = (
+                        self._loaded_inference_initial_pose_sync_duration_s
+                    )
+                if client is not None:
+                    task_instruction = (
+                        request.task_info.task_instruction[0]
+                        if request.task_info.task_instruction
+                        else ''
+                    )
+                    result = self._resume_inference_client(
+                        client,
+                        task_instruction=task_instruction,
+                        publish_to_robot=loaded_publish_to_robot,
+                        initial_pose_sync_duration_s=loaded_initial_pose_sync_duration_s,
+                        action_steps=None if resume_action_steps == -1 else resume_action_steps,
+                        record=getattr(request.task_info, 'record_inference_mode', False),
+                    )
+                    response.success = result.success
+                    response.message = result.message or 'Inference resumed'
+                else:
+                    response.success = False
+                    response.message = 'No inference session active'
 
-                    elif request.command == SendCommand.Request.RERECORD:
-                        # Stop and save the current episode (no review
-                        # flag — that field was removed); orchestrator
-                        # still owns inference teardown + timer_manager.
-                        self.get_logger().info('Cancelling current recording (forwarder)')
-                        sync_stop_verified_client = (
-                            self._prepare_active_initial_pose_sync_teardown()
-                        )
-                        cd_result = self._forward_recording(
-                            RecordingCommand.Request.RERECORD,
-                            task_info=request.task_info,
-                        )
-                        if (cd_result.success
-                                and cd_result.response is not None
-                                and cd_result.response.success):
-                            # Inference teardown stays orchestrator-side.
-                            self._teardown_inference_client(
-                                stop_verified_client=sync_stop_verified_client,
-                            )
-                            self._set_session_active(
-                                on_recording=False, on_inference=False,
-                            )
-                            if self.timer_manager:
-                                self.timer_manager.stop(timer_name='collection')
-                            response.success = True
-                            response.message = (
-                                cd_result.response.message or 'Recording cancelled'
-                            )
-                        else:
-                            self._apply_cyclo_data_response(cd_result, response)
+            elif request.command == SendCommand.Request.UPDATE_INSTRUCTION:
+                # Mid-run language re-conditioning. Lifecycle stays
+                # at INFERENCING — no inference_phase publish.
+                self._cache_ui_task_info(
+                    request.task_info,
+                    'UPDATE_INSTRUCTION',
+                )
+                with self._state_lock:
+                    client = self.container_service_client
+                if client is not None:
+                    task_instruction = (
+                        request.task_info.task_instruction[0]
+                        if request.task_info.task_instruction
+                        else ''
+                    )
+                    result = client.inference_command(
+                        ContainerServiceClient.CMD_UPDATE_INSTRUCTION,
+                        task_instruction=task_instruction,
+                    )
+                    if result.success:
+                        self._loaded_inference_instruction = task_instruction.strip()
+                    response.success = result.success
+                    response.message = (
+                        result.message or 'Instruction updated'
+                    )
+                else:
+                    response.success = False
+                    response.message = 'No inference session active'
+            else:
+                response.success = False
+                response.message = 'Unsupported command'
 
-                    elif request.command == SendCommand.Request.STOP_INFERENCE:
-                        with self._state_lock:
-                            client = self.container_service_client
-                        if client is not None:
-                            result = self._pause_inference_client(client)
-                            if result.success:
-                                self._publish_inference_phase(
-                                    InferenceStatus.PAUSED,
-                                )
-                            response.success = result.success
-                            response.message = result.message or 'Inference paused'
-                        else:
-                            response.success = False
-                            response.message = 'No inference session active'
-
-                    elif request.command == SendCommand.Request.RESUME_INFERENCE:
-                        resume_action_steps = getattr(request.task_info, 'action_steps', -1)
-                        if resume_action_steps != -1:
-                            self._validate_action_steps_edit(request.task_info)
-                            resume_action_steps = request.task_info.action_steps
-                        with self._state_lock:
-                            client = self.container_service_client
-                            loaded_publish_to_robot = (
-                                self._loaded_inference_publish_to_robot
-                            )
-                            loaded_initial_pose_sync_duration_s = (
-                                self._loaded_inference_initial_pose_sync_duration_s
-                            )
-                        if client is not None:
-                            task_instruction = (
-                                request.task_info.task_instruction[0]
-                                if request.task_info.task_instruction
-                                else ''
-                            )
-                            result = self._resume_inference_client(
-                                client,
-                                task_instruction=task_instruction,
-                                publish_to_robot=loaded_publish_to_robot,
-                                initial_pose_sync_duration_s=loaded_initial_pose_sync_duration_s,
-                                action_steps=None if resume_action_steps == -1 else resume_action_steps,
-                            )
-                            response.success = result.success
-                            response.message = result.message or 'Inference resumed'
-                        else:
-                            response.success = False
-                            response.message = 'No inference session active'
-
-                    elif request.command == SendCommand.Request.UPDATE_INSTRUCTION:
-                        # Mid-run language re-conditioning. Lifecycle stays
-                        # at INFERENCING — no inference_phase publish.
-                        self._cache_ui_task_info(
-                            request.task_info,
-                            'UPDATE_INSTRUCTION',
-                        )
-                        with self._state_lock:
-                            client = self.container_service_client
-                        if client is not None:
-                            task_instruction = (
-                                request.task_info.task_instruction[0]
-                                if request.task_info.task_instruction
-                                else ''
-                            )
-                            result = client.inference_command(
-                                ContainerServiceClient.CMD_UPDATE_INSTRUCTION,
-                                task_instruction=task_instruction,
-                            )
-                            if result.success:
-                                self._loaded_inference_instruction = task_instruction.strip()
-                            response.success = result.success
-                            response.message = (
-                                result.message or 'Instruction updated'
-                            )
-                        else:
-                            response.success = False
-                            response.message = 'No inference session active'
-
-                    elif request.command == SendCommand.Request.FINISH:
-                        # Two UI buttons land here, with different intent:
-                        #
-                        #   * Record page "Save"  → task_type='record'.
-                        #     Stop recording only, leave any active
-                        #     inference session alone. (Old behaviour
-                        #     tore down inference too, which closed
-                        #     RobotClient mid-session when recording was
-                        #     started from the record page during
-                        #     inference.)
-                        #
-                        #   * Inference page "Clear" → task_type='inference'.
-                        #     Tooltip is "Stop inference and unload model";
-                        #     this is the inference end-of-session path
-                        #     and must STOP + UNLOAD + disconnect the
-                        #     container client.
-                        is_inference_clear = (
-                            request.task_info.task_type == 'inference'
-                        )
-                        if is_inference_clear:
-                            with self._recording_command_lock:
-                                if self.on_recording:
-                                    raise ValueError('Save or Discard recording before Clear')
-                                # Prevent a trigger START between this check and teardown.
-                                self._inference_record_clear_pending = True
-                        self.get_logger().info(
-                            'Finishing '
-                            f'{"inference session" if is_inference_clear else "recording"} '
-                            '(forwarder)'
-                        )
-                        sync_stop_verified_client = None
-                        if is_inference_clear:
-                            sync_stop_verified_client = (
-                                self._prepare_active_initial_pose_sync_teardown()
-                            )
-                        cd_result = self._forward_recording(
-                            RecordingCommand.Request.FINISH,
-                            task_info=request.task_info,
-                        )
-                        if is_inference_clear:
-                            self._teardown_inference_client(
-                                stop_verified_client=sync_stop_verified_client,
-                            )
-                            self._set_session_active(
-                                on_recording=False, on_inference=False,
-                            )
-                            if self.timer_manager:
-                                self.timer_manager.stop(timer_name='collection')
-                            # Cleanup is asynchronous. Only its UNLOAD ACK may
-                            # clear the runtime session and publish READY.
-                            response.success = True
-                            response.message = 'Inference cleanup requested'
-                        else:
-                            if (cd_result.success
-                                    and cd_result.response is not None
-                                    and cd_result.response.success):
-                                self._set_session_active(on_recording=False)
-                                response.success = True
-                                response.message = (
-                                    cd_result.response.message
-                                    or 'Recording saved'
-                                )
-                            else:
-                                self._apply_cyclo_data_response(
-                                    cd_result, response)
-
-                    elif request.command == SendCommand.Request.SKIP_TASK:
-                        # Simplified-mode semantics: skip == stop-and-save
-                        # plus tear down inference state.
-                        self.get_logger().info('Skipping current recording (forwarder)')
-                        sync_stop_verified_client = (
-                            self._prepare_active_initial_pose_sync_teardown()
-                        )
-                        cd_result = self._forward_recording(
-                            RecordingCommand.Request.RERECORD,
-                            task_info=request.task_info,
-                        )
-                        self._teardown_inference_client(
-                            stop_verified_client=sync_stop_verified_client,
-                        )
-                        self._set_session_active(
-                            on_recording=False, on_inference=False,
-                        )
-                        if self.timer_manager:
-                            self.timer_manager.stop(timer_name='collection')
-                        response.success = True
-                        response.message = (
-                            cd_result.response.message
-                            if (cd_result.response is not None)
-                            else (cd_result.message or 'Recording cancelled')
-                        )
-
-                    elif request.command == SendCommand.Request.CANCEL:
-                        # Record-page Discard — drop the active episode
-                        # entirely (no needs_review save). Same task_type
-                        # split as FINISH so an inference session running
-                        # alongside the recording isn't torn down.
-                        is_inference_cancel = (
-                            request.task_info.task_type == 'inference'
-                        )
-                        self.get_logger().info(
-                            'Discarding current recording '
-                            f'({"inference session" if is_inference_cancel else "record-only"})'
-                        )
-                        sync_stop_verified_client = None
-                        if is_inference_cancel:
-                            sync_stop_verified_client = (
-                                self._prepare_active_initial_pose_sync_teardown()
-                            )
-                        cd_result = self._forward_recording(
-                            RecordingCommand.Request.CANCEL,
-                            task_info=request.task_info,
-                        )
-                        if is_inference_cancel:
-                            self._teardown_inference_client(
-                                stop_verified_client=sync_stop_verified_client,
-                            )
-                            self._set_session_active(
-                                on_recording=False, on_inference=False,
-                            )
-                            if self.timer_manager:
-                                self.timer_manager.stop(timer_name='collection')
-                        else:
-                            self._set_session_active(on_recording=False)
-                        response.success = True
-                        response.message = (
-                            cd_result.response.message
-                            if (cd_result.response is not None)
-                            else (cd_result.message or 'Recording cancelled')
-                        )
 
         except Exception as e:
             self.get_logger().error(f'Error in user interaction: {str(e)}')
@@ -2946,37 +2954,40 @@ class OrchestratorNode(Node):
     def set_robot_type_callback(self, request, response):
         try:
             self.get_logger().info(f'Setting robot type to: {request.robot_type}')
-            with self._recording_command_lock:
+            with self._command_scope(self._inference_command_lock, blocking=False), \
+                    self._command_scope(self._recording_command_lock, blocking=False):
+                if request.robot_type == self.robot_type and self.communicator is not None:
+                    response.success = True
+                    response.message = f'Robot type already set to {self.robot_type}'
+                    return response
                 if request.robot_type != self.robot_type:
-                    if self.on_recording or self.on_inference:
+                    if (self.on_recording or self.on_inference or self._inference_recording.busy
+                            or getattr(self, '_recording_task_info', None) is not None):
                         raise ValueError('Cannot change robot during an active task')
-                    self._inference_recording.configure(request.robot_type, '', '')
                 self.robot_type = request.robot_type
-            self.clear_parameters()
-            self.init_ros_params(self.robot_type)
+                self.clear_parameters()
+                self.init_ros_params(self.robot_type)
 
-            # Prepare rosbag subscriptions on the cyclo_data side so the
-            # first recording command starts without warmup delay. Part
-            # C2d-5 — prior versions called self.communicator.prepare_rosbag
-            # directly; that path now lives behind RecordingCommand.REFRESH_TOPICS.
-            if self.communicator is not None:
-                rosbag_topics = self.communicator.get_mcap_topics()
-                cd_result = self._cyclo_data.send_recording_command(
-                    command=RecordingCommand.Request.REFRESH_TOPICS,
-                    robot_type=self.robot_type,
-                    topics=rosbag_topics,
-                )
-                if cd_result.success and cd_result.response is not None \
-                        and cd_result.response.success:
-                    self.get_logger().info(
-                        f'Rosbag prepared via cyclo_data '
-                        f'({len(rosbag_topics)} topics) — ready for recording')
+                # Prepare rosbag subscriptions on the cyclo_data side so the
+                # first recording command starts without warmup delay. Part
+                # C2d-5 — prior versions called self.communicator.prepare_rosbag
+                # directly; that path now lives behind RecordingCommand.REFRESH_TOPICS.
+                if self.communicator is not None:
+                    rosbag_topics = self.communicator.get_mcap_topics()
+                    cd_result = self._forward_recording(
+                        RecordingCommand.Request.REFRESH_TOPICS, include_topics=True,
+                    )
+                    if cd_result.success and cd_result.response is not None \
+                            and cd_result.response.success:
+                        self.get_logger().info(
+                            f'Rosbag prepared via cyclo_data '
+                            f'({len(rosbag_topics)} topics) — ready for recording')
+                    else:
+                        self.get_logger().warn(
+                            'cyclo_data REFRESH_TOPICS forward failed on set_robot_type — '
+                            f'{cd_result.message or "no response"}')
                 else:
-                    self.get_logger().warn(
-                        'cyclo_data REFRESH_TOPICS forward failed on set_robot_type — '
-                        f'{cd_result.message or "no response"}')
-            else:
-                self.get_logger().warn('Communicator not initialized — prepare skipped')
+                    self.get_logger().warn('Communicator not initialized — prepare skipped')
 
             response.success = True
             response.message = f'Robot type set to {self.robot_type}'
@@ -3271,6 +3282,7 @@ class OrchestratorNode(Node):
                         stopped = client.inference_command(ContainerServiceClient.CMD_STOP)
                         if not stopped.success:
                             raise RuntimeError(f'STOP rejected: {stopped.message}')
+                    self._save_linked_recording(client)
                     with self._state_lock:
                         if self.container_service_client is not client:
                             completed = True
@@ -3278,6 +3290,7 @@ class OrchestratorNode(Node):
                     unloaded = client.inference_command(ContainerServiceClient.CMD_UNLOAD)
                     if not unloaded.success:
                         raise RuntimeError(f'UNLOAD rejected: {unloaded.message}')
+                    self._inference_recording.detach(client)
                     with self._state_lock:
                         if self.container_service_client is client:
                             self.container_service_client = None
@@ -3320,7 +3333,8 @@ class OrchestratorNode(Node):
         threading.Thread(target=_cleanup, daemon=True).start()
 
     def _record_trigger_total_segments(self) -> int:
-        task_info = self._prepared_record_task_info
+        task_info = (getattr(self, '_recording_task_info', None)
+                     or self._prepared_record_task_info)
         if task_info is None:
             return 1
         subtasks = [
@@ -3332,15 +3346,16 @@ class OrchestratorNode(Node):
     def _advance_trigger_record_cursor_after_save(self, saved_index: int) -> None:
         total = self._record_trigger_total_segments()
         if saved_index >= total - 1:
-            self._trigger_record_active_segment_index = 0
-            self._trigger_record_next_segment_index = 0
+            self._trigger_record_active_segment_index = saved_index
+            self._trigger_record_next_segment_index = total
             return
         next_index = min(saved_index + 1, total - 1)
         self._trigger_record_active_segment_index = next_index
         self._trigger_record_next_segment_index = next_index
 
     def _start_record_trigger_segment(self, segment_index: int) -> bool:
-        task_info = self._prepared_record_task_info
+        task_info = (getattr(self, '_recording_task_info', None)
+                     or self._prepared_record_task_info)
         if task_info is None:
             self.get_logger().warning(
                 'Trigger record start ignored: prepare the Record session first')
@@ -3351,7 +3366,8 @@ class OrchestratorNode(Node):
             return False
 
         task_name = f'{self.robot_type}_{task_info.task_name}'
-        if getattr(self, '_current_task_name', None) != task_name:
+        if (getattr(self, '_current_task_name', None) != task_name
+                and not self.on_inference):
             self.get_logger().info(
                 f'Trigger: initialising task config (task={task_name})')
             self.init_robot_control_parameters_from_user_task(task_info)
@@ -3362,20 +3378,16 @@ class OrchestratorNode(Node):
 
         self.get_logger().info(
             f'Trigger: START_SEGMENT segment={segment_index}')
-        cd_result = self._forward_recording(
+        cd_result = self._command_recording(
             RecordingCommand.Request.START_SEGMENT,
             task_info=task_info,
-            include_topics=True,
             segment_index=segment_index,
+            # Continuing an existing episode must keep its destination.
+            inference_recording=bool(getattr(task_info, 'record_inference_mode', False)),
         )
         if (cd_result.success
                 and cd_result.response is not None
                 and cd_result.response.success):
-            self._trigger_record_active_segment_index = segment_index
-            self._set_session_active(
-                on_recording=True,
-                start_time=time.perf_counter(),
-            )
             return True
         message = (
             cd_result.response.message
@@ -3385,7 +3397,8 @@ class OrchestratorNode(Node):
         return False
 
     def _stop_record_trigger_segment(self) -> None:
-        task_info = self._prepared_record_task_info
+        task_info = (getattr(self, '_recording_task_info', None)
+                     or self._prepared_record_task_info)
         if task_info is None:
             self.get_logger().warning(
                 'Trigger record save ignored: prepare the Record session first')
@@ -3393,10 +3406,12 @@ class OrchestratorNode(Node):
         segment_index = int(self._trigger_record_active_segment_index)
         total = self._record_trigger_total_segments()
 
-        self.get_logger().info(
-            f'Trigger: STOP_SEGMENT segment={segment_index}')
-        cd_result = self._forward_recording(
-            RecordingCommand.Request.STOP_SEGMENT,
+        final = segment_index >= total - 1
+        command = RecordingCommand.Request.FINISH if final else RecordingCommand.Request.STOP_SEGMENT
+        label = 'FINISH' if final else 'STOP_SEGMENT'
+        self.get_logger().info(f'Trigger: {label} segment={segment_index}')
+        cd_result = self._command_recording(
+            command,
             task_info=task_info,
             segment_index=segment_index,
         )
@@ -3407,28 +3422,10 @@ class OrchestratorNode(Node):
                 cd_result.response.message
                 if cd_result.response is not None else cd_result.message
             )
-            self.get_logger().error(f'Trigger STOP_SEGMENT failed: {message}')
+            self.get_logger().error(f'Trigger {label} failed: {message}')
             return
 
-        self._set_session_active(on_recording=False)
-        if segment_index >= total - 1:
-            self.get_logger().info('Trigger: FINISH_EPISODE')
-            finish_result = self._forward_recording(
-                RecordingCommand.Request.FINISH_EPISODE,
-                task_info=task_info,
-            )
-            if (finish_result.success
-                    and finish_result.response is not None
-                    and finish_result.response.success):
-                self._trigger_record_active_segment_index = 0
-                self._trigger_record_next_segment_index = 0
-            else:
-                message = (
-                    finish_result.response.message
-                    if finish_result.response is not None
-                    else finish_result.message
-                )
-                self.get_logger().error(f'Trigger FINISH_EPISODE failed: {message}')
+        if final:
             return
 
         next_index = segment_index + 1
@@ -3436,7 +3433,8 @@ class OrchestratorNode(Node):
         self._start_record_trigger_segment(next_index)
 
     def _cancel_record_trigger_segment(self) -> None:
-        task_info = self._prepared_record_task_info
+        task_info = (getattr(self, '_recording_task_info', None)
+                     or self._prepared_record_task_info)
         if task_info is None:
             self.get_logger().warning(
                 'Trigger record cancel ignored: prepare the Record session first')
@@ -3444,7 +3442,7 @@ class OrchestratorNode(Node):
         segment_index = int(self._trigger_record_active_segment_index)
         self.get_logger().info(
             f'Trigger: CANCEL_SEGMENT segment={segment_index}')
-        cd_result = self._forward_recording(
+        cd_result = self._command_recording(
             RecordingCommand.Request.CANCEL_SEGMENT,
             task_info=task_info,
             segment_index=segment_index,
@@ -3452,8 +3450,6 @@ class OrchestratorNode(Node):
         if (cd_result.success
                 and cd_result.response is not None
                 and cd_result.response.success):
-            self._set_session_active(on_recording=False)
-            self._trigger_record_next_segment_index = segment_index
             return
         message = (
             cd_result.response.message
@@ -3461,23 +3457,14 @@ class OrchestratorNode(Node):
         )
         self.get_logger().error(f'Trigger CANCEL_SEGMENT failed: {message}')
 
-    def _toggle_inference_trigger_recording(self, is_recording: bool) -> None:
-        command = RecordingCommand.Request.STOP if is_recording else RecordingCommand.Request.START
-        self._inference_record_trigger_command(command)
-
-    def _cancel_inference_trigger_recording(self) -> None:
-        self._inference_record_trigger_command(RecordingCommand.Request.CANCEL)
-
-    def _inference_record_trigger_command(self, command):
+    def handle_joystick_trigger(self, joystick_mode: str):
         try:
-            result = self._command_inference_recording(command)
-            if not result.success or result.response is None or not result.response.success:
-                message = result.response.message if result.response is not None else result.message
-                self.get_logger().error(f'Trigger recording failed: {message}')
+            with self._command_scope(self._recording_command_lock, blocking=False):
+                self._handle_recording_trigger(joystick_mode)
         except Exception as exc:
             self.get_logger().error(f'Trigger recording failed: {exc}')
 
-    def handle_joystick_trigger(self, joystick_mode: str):
+    def _handle_recording_trigger(self, joystick_mode: str):
         """
         Handle leader tact triggers as backend-owned recording controls.
 
@@ -3491,30 +3478,31 @@ class OrchestratorNode(Node):
             return
 
         if joystick_mode in ('right', 'left'):
-            snapshot_on_recording, snapshot_on_inference = (
-                self._snapshot_session_state()
-            )
-            if snapshot_on_inference:
-                if self._get_inference_record_task_info() is None:
-                    self.get_logger().warning(
-                        'Inference trigger ignored: no inference task info available')
-                    return
-                if joystick_mode == 'right':
-                    self._toggle_inference_trigger_recording(snapshot_on_recording)
-                elif snapshot_on_recording:
-                    self._cancel_inference_trigger_recording()
-                else:
-                    self.get_logger().debug(
-                        'Inference trigger cancel ignored: no active recording')
+            snapshot_on_recording, _ = self._snapshot_session_state()
+            owned_task = getattr(self, '_recording_task_info', None)
+            if (snapshot_on_recording
+                    and getattr(self, '_recording_start_command', None) == RecordingCommand.Request.START):
+                command = (RecordingCommand.Request.STOP if joystick_mode == 'right'
+                           else RecordingCommand.Request.CANCEL)
+                result = self._command_recording(command)
+                if not result.success or result.response is None or not result.response.success:
+                    message = result.response.message if result.response is not None else result.message
+                    self.get_logger().error(f'Trigger recording failed: {message}')
                 return
 
-            if self._prepared_record_task_info is None:
+            if owned_task is None and getattr(self, '_prepared_record_task_info', None) is None:
                 self.get_logger().warning(
                     'Record trigger ignored: prepare the Record session first')
                 return
             if joystick_mode == 'right':
                 if snapshot_on_recording:
                     self._stop_record_trigger_segment()
+                elif (owned_task is not None and self._trigger_record_next_segment_index
+                      >= self._record_trigger_total_segments()):
+                    result = self._command_recording(RecordingCommand.Request.FINISH_EPISODE)
+                    if not result.success or result.response is None or not result.response.success:
+                        message = result.response.message if result.response is not None else result.message
+                        self.get_logger().error(f'Trigger FINISH_EPISODE failed: {message}')
                 else:
                     self._start_record_trigger_segment(
                         int(self._trigger_record_next_segment_index)
@@ -3534,9 +3522,8 @@ class OrchestratorNode(Node):
         else:
             self.get_logger().info(f'Unknown joystick trigger: {joystick_mode}')
 
-    # _auto_create_recording_session removed in Step 3 Part C2d-5 — the
-    # joystick handler now reuses self._last_ui_task_info + forwards START
-    # to cyclo_data directly via _forward_recording().
+    # Leader and UI recording use the prepared Record task and the same
+    # command lifecycle; inference never allocates a recording destination.
 
     # HF API Worker lifecycle + /huggingface/status publisher moved to
     # cyclo_data.HubService (Step 3 Part C2c). The UI-facing
@@ -3556,7 +3543,9 @@ def main(args=None):
     rclpy.init(args=args)
 
     node = OrchestratorNode()
-    executor = MultiThreadedExecutor()
+    # Record and inference may each wait on one outbound RPC concurrently.
+    # Reserve response/status capacity even on hosts with only two CPU cores.
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     try:
         executor.spin()

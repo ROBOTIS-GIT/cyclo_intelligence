@@ -23,6 +23,7 @@ from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
+from shared.recording_contract import MANUAL_RECORDING, INFERENCE_RECORDING
 
 
 def _env_int(name, default):
@@ -68,6 +69,17 @@ def generate_launch_description():
         output='screen'
     )
 
+    inference_rosbag_recorder_node = Node(
+        package='rosbag_recorder',
+        executable='service_bag_recorder',
+        name='inference_service_bag_recorder',
+        output='screen',
+        remappings=[
+            (MANUAL_RECORDING.bag_service, INFERENCE_RECORDING.bag_service),
+            (MANUAL_RECORDING.bag_monitor, INFERENCE_RECORDING.bag_monitor),
+        ],
+    )
+
     # web_video_server node
     web_video_server_node = Node(
         package='web_video_server',
@@ -81,5 +93,6 @@ def generate_launch_description():
         orchestrator_launch,
         rosbridge_websocket_node,
         rosbag_recorder_node,
+        inference_rosbag_recorder_node,
         web_video_server_node
     ])

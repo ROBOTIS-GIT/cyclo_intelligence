@@ -16,7 +16,9 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
-import { MdHome, MdVideocam, MdMemory, MdWidgets, MdAccountTree } from 'react-icons/md';
+import { MdHome, MdWidgets, MdAccountTree } from 'react-icons/md';
+import { BsJoystick } from 'react-icons/bs';
+import { FiHome } from 'react-icons/fi';
 import { TbMapRoute } from 'react-icons/tb';
 import { GoGraph } from 'react-icons/go';
 import { Toaster } from 'react-hot-toast';
@@ -24,12 +26,12 @@ import toast from 'react-hot-toast';
 import './App.css';
 import ThemeToggle from './components/ThemeToggle';
 import HomePage from './pages/HomePage';
-import RecordPage from './pages/RecordPage';
-import InferencePage from './pages/InferencePage';
+import OperationWorkspace from './pages/OperationWorkspace';
 import TrainingPage from './pages/TrainingPage';
 import EditDatasetPage from './pages/EditDatasetPage';
 import { useRosTopicSubscription } from './hooks/useRosTopicSubscription';
 import rosConnectionManager from './utils/rosConnectionManager';
+import { initializeRecordingAudio } from './utils/recordingAudio';
 import { useDispatch, useSelector } from 'react-redux';
 import { moveToPage, persistCurrentPage } from './features/ui/uiSlice';
 import { persistRobotType } from './features/tasks/taskSlice';
@@ -119,6 +121,7 @@ function App() {
 
   // Subscribe to task status from ROS topic (always active)
   const rosSubscriptionControls = useRosTopicSubscription();
+  useEffect(initializeRecordingAudio, []);
 
   // rosHost is now seeded by rosSlice initialState (window.location.hostname),
   // so we no longer need to dispatch it here.
@@ -224,11 +227,6 @@ function App() {
     dispatch(moveToPage(PageType.HOME));
   };
 
-  const handleAppHubNavigation = () => {
-    if (typeof window === 'undefined') return;
-    window.location.href = 'http://localhost:3000/app';
-  };
-
   // Check conditions for Record page navigation
   const handleRecordPageNavigation = () => {
     if (process.env.REACT_APP_DEBUG === 'true') {
@@ -258,36 +256,6 @@ function App() {
     // Allow navigation if conditions are met
     console.log('Robot type set, allowing navigation to Record page');
     dispatch(moveToPage(PageType.RECORD));
-  };
-
-  const handleInferencePageNavigation = () => {
-    if (process.env.REACT_APP_DEBUG === 'true') {
-      console.log('handleInferencePageNavigation');
-      isFirstLoad.current = false;
-      dispatch(moveToPage(PageType.INFERENCE));
-      return;
-    }
-
-    // Allow navigation if task is in progress
-    if (robotType && robotType !== '') {
-      console.log('robot type:', robotType, '=> allowing navigation to Inference page');
-      isFirstLoad.current = false;
-      dispatch(moveToPage(PageType.INFERENCE));
-      return;
-    }
-
-    // Block navigation if robot type is not set
-    if (!robotType || robotType.trim() === '') {
-      toast.error('Please select a robot type first in the Home page', {
-        duration: 4000,
-      });
-      console.log('Robot type not set, blocking navigation to Inference page');
-      return;
-    }
-
-    // Allow navigation if conditions are met
-    console.log('Robot type set, allowing navigation to Inference page');
-    dispatch(moveToPage(PageType.INFERENCE));
   };
 
   const handleTrainingPageNavigation = () => {
@@ -356,12 +324,12 @@ function App() {
   );
 
   const classShortcutButton = clsx(
-    'h-8',
+    'inline-flex h-8 w-8 shrink-0 items-center justify-center no-underline',
     'rounded-full',
     'border',
     'border-gray-200',
     'bg-white',
-    'px-2',
+    'p-0',
     'text-xs',
     'font-semibold',
     'text-gray-700',
@@ -371,6 +339,7 @@ function App() {
     'hover:border-blue-400',
     'hover:text-blue-600',
     'hover:shadow-md',
+    'motion-safe:hover:scale-110',
     'dark:border-slate-700',
     'dark:bg-slate-800',
     'dark:text-slate-100',
@@ -378,10 +347,7 @@ function App() {
     'dark:hover:text-blue-300'
   );
 
-  const managerHref =
-    typeof window === 'undefined'
-      ? 'http://localhost:3000/home'
-      : `http://${window.location.hostname}:3000/home`;
+  const managerOrigin = `http://${window.location.hostname}:3000`;
 
   return (
     <div className="flex min-h-screen w-screen bg-white text-gray-900 dark:bg-slate-950 dark:text-slate-100">
@@ -394,20 +360,17 @@ function App() {
           <div className="w-full px-2 pt-3 pb-2 flex flex-col gap-2 border-b border-gray-200 dark:border-slate-800">
             <ThemeToggle />
             <div className="flex items-center justify-center gap-1.5">
-              <button
-                type="button"
-                className={clsx(classShortcutButton, 'min-w-12', {
-                  'bg-gray-300 text-gray-900 dark:bg-slate-700 dark:text-white': page === PageType.HOME,
-                })}
-                onClick={handleAppHubNavigation}
-                title="Cyclo Apps"
-                aria-label="Cyclo Apps"
-              >
-                Home
-              </button>
               <a
-                href={managerHref}
-                className={clsx(classShortcutButton, 'w-8 px-0 flex items-center justify-center no-underline')}
+                href={`${managerOrigin}/app`}
+                className={classShortcutButton}
+                title="Apps"
+                aria-label="Apps"
+              >
+                <FiHome size={18} aria-hidden="true" />
+              </a>
+              <a
+                href={`${managerOrigin}/dashboard`}
+                className={classShortcutButton}
                 title="Cyclo Manager"
                 aria-label="Cyclo Manager"
               >
@@ -415,14 +378,12 @@ function App() {
               </a>
               <button
                 type="button"
-                className={clsx(classShortcutButton, 'w-8 px-0', {
-                  'bg-gray-300 text-gray-900 dark:bg-slate-700 dark:text-white': page === PageType.HOME,
-                })}
+                className={classShortcutButton}
                 onClick={handleHomePageNavigation}
                 title="Cyclo Intelligence"
                 aria-label="Cyclo Intelligence"
               >
-                C
+                I
               </button>
             </div>
           </div>
@@ -441,13 +402,17 @@ function App() {
           {/* Record page button */}
           <button
             className={clsx(classPageButton, {
-              'hover:bg-gray-200 active:bg-gray-400 dark:hover:bg-slate-800 dark:active:bg-slate-700': page !== PageType.RECORD,
-              'bg-gray-300 dark:bg-slate-700': page === PageType.RECORD,
+              'hover:bg-gray-200 active:bg-gray-400 dark:hover:bg-slate-800 dark:active:bg-slate-700': page !== PageType.RECORD && page !== PageType.INFERENCE,
+              'bg-gray-300 dark:bg-slate-700': page === PageType.RECORD || page === PageType.INFERENCE,
             })}
             onClick={handleRecordPageNavigation}
+            title="Record & Inference"
+            aria-label="Record & Inference"
           >
-            <MdVideocam size={32} className="mb-1.5" />
-            <span className="mt-1 text-sm">Record</span>
+            <BsJoystick size={32} className="mb-1.5" aria-hidden="true" />
+            <span className="mt-1 text-center text-sm leading-tight">
+              Record<br />Inference
+            </span>
           </button>
           {/* Edit dataset page button */}
           <button
@@ -475,18 +440,6 @@ function App() {
             </span>
           </button>
 
-          {/* Inference page button */}
-          <button
-            className={clsx(classPageButton, {
-              'hover:bg-gray-200 active:bg-gray-400 dark:hover:bg-slate-800 dark:active:bg-slate-700': page !== PageType.INFERENCE,
-              'bg-gray-300 dark:bg-slate-700': page === PageType.INFERENCE,
-            })}
-            onClick={handleInferencePageNavigation}
-          >
-            <MdMemory size={32} className="mb-1.5" />
-            <span className="mt-1 text-sm">Inference</span>
-          </button>
-
           {/* Divider line */}
           <div
             role="separator"
@@ -511,13 +464,11 @@ function App() {
         </div>
         </aside>
       )}
-      <main className="flex-1 flex flex-col h-screen bg-white dark:bg-slate-950">
+      <main className="flex-1 min-w-0 flex flex-col h-screen bg-white dark:bg-slate-950">
         {page === PageType.HOME ? (
           <HomePage />
-        ) : page === PageType.RECORD ? (
-          <RecordPage isActive={page === PageType.RECORD} />
-        ) : page === PageType.INFERENCE ? (
-          <InferencePage isActive={page === PageType.INFERENCE} />
+        ) : page === PageType.RECORD || page === PageType.INFERENCE ? (
+          <OperationWorkspace />
         ) : page === PageType.TRAINING ? (
           <TrainingPage isActive={page === PageType.TRAINING} />
         ) : page === PageType.EDIT_DATASET ? (

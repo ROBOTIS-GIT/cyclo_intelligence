@@ -39,6 +39,8 @@ def generate_launch_description():
         executable='cyclo_data_node',
         name='cyclo_data',
         output='screen',
+        # Two bounded recorder STOP waits, followed by local writer cleanup.
+        sigterm_timeout='15',
     )
 
     return LaunchDescription(managed_runtime_actions([
