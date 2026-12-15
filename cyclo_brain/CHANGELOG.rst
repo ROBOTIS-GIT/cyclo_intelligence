@@ -2,10 +2,11 @@
 Changelog for package cyclo_brain
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.0 (2026-12-15)
 ------------------
 * Pause model execution on teleop handoff and resume eligible sessions using fresh observations instead of queued actions.
 * Install the pinned Zenoh ROS 2 SDK in inference images without requiring a host SDK checkout.
+* Pin the LeRobot Worker source to the merged revision of lerobot-cyclo on main.
 * Contributors: Taehyeong Kim
 
 1.5.1 (2026-11-16)

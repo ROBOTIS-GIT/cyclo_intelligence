@@ -2,9 +2,10 @@
 Changelog for package cyclo_intelligence
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.0 (2026-12-15)
 ------------------
-* Unified recording and inference in Operate. Record tasks can run independently of inference, including during teleoperation.
+* Unified recording and inference in the Record & Inference workspace. Manual recording remains independent of inference, including during teleoperation.
+* Added opt-in recording for Real Robot Deploy: each run saves a separate episode in the task's inference folder without taking over a manual recording.
 * Added inference handoff on configured robots and removed the separate Try Results evaluation workflow.
 * Added episode deletion with renumbering in Review Episodes and custom output names for LeRobot conversion.
 * Moved the Zenoh ROS 2 SDK from a host submodule to a pinned wheel in the core and inference Worker images. Rebuild matching images and generated interfaces together.
