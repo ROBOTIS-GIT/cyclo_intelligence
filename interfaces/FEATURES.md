@@ -190,6 +190,19 @@ HuggingFace operation status.
 
 ---
 
+### HFTransferProgress
+**File**: `msg/HFTransferProgress.msg`
+
+`/huggingface/transfer_progress` reports model and dataset uploads and downloads.
+`operation`, `repo_type` and `repo_id` identify the transfer. Download bytes
+include cached files. Upload totals use the local folder size. The Hub's
+reported upload bytes can be lower due to compression or deduplication.
+`percentage`, `bytes_per_second` and `eta_seconds` are estimates. An ETA of
+-1 means no estimate is available. `/huggingface/status` remains authoritative
+for completion and cancellation.
+
+---
+
 ### BrowserItem
 **File**: `msg/BrowserItem.msg`
 

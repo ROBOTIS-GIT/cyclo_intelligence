@@ -17,6 +17,7 @@ sys.path.insert(0, str(_REPO_ROOT / "orchestrator"))
 sys.path.insert(0, str(_REPO_ROOT / "shared"))
 
 import cyclo_data  # noqa: E402
+import cyclo_data.hub  # noqa: E402
 import cyclo_data.recorder  # noqa: E402
 import cyclo_data.services  # noqa: E402
 

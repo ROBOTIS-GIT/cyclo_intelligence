@@ -17,6 +17,7 @@
  */
 
 import { createSlice } from '@reduxjs/toolkit';
+import HFStatus from '../../constants/HFStatus';
 
 const initialState = {
   // --- Merge (rosbag task folders) -----------------------------------------
@@ -56,6 +57,7 @@ const initialState = {
     total: 0,
     percentage: 0.0,
   },
+  transferProgress: null,
   downloadStatus: {
     current: 0,
     total: 0,
@@ -123,16 +125,33 @@ const editDatasetSlice = createSlice({
       state.hfRepoIdDownload = action.payload;
     },
     setHFStatus: (state, action) => {
+      if (action.payload !== state.hfStatus) {
+        state.transferProgress = null;
+      }
       state.hfStatus = action.payload;
     },
     setHFDataType: (state, action) => {
       state.hfDataType = action.payload;
     },
     setUploadStatus: (state, action) => {
+      if (action.payload.repoId !== state.uploadStatus.repoId) {
+        state.transferProgress = null;
+      }
       state.uploadStatus = action.payload;
     },
     setDownloadStatus: (state, action) => {
+      if (action.payload.repoId !== state.downloadStatus.repoId) {
+        state.transferProgress = null;
+      }
       state.downloadStatus = action.payload;
+    },
+    setTransferProgress: (state, { payload }) => {
+      const uploading = payload.operation === 'upload' && state.hfStatus === HFStatus.UPLOADING;
+      const downloading = payload.operation === 'download' && state.hfStatus === HFStatus.DOWNLOADING;
+      const active = uploading ? state.uploadStatus : state.downloadStatus;
+      if ((uploading || downloading) && active.repoId === payload.repo_id && payload.total_bytes > 0) {
+        state.transferProgress = payload;
+      }
     },
     setConversionStatus: (state, action) => {
       state.conversionStatus = { ...state.conversionStatus, ...action.payload };
@@ -158,6 +177,7 @@ export const {
   setHFDataType,
   setUploadStatus,
   setDownloadStatus,
+  setTransferProgress,
   setConversionStatus,
 } = editDatasetSlice.actions;
 

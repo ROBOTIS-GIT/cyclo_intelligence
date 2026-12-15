@@ -27,6 +27,7 @@ import {
 } from 'react-icons/md';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 import TokenInputPopup from './TokenInputPopup';
+import TransferProgress from './TransferProgress';
 import HFStatus from '../constants/HFStatus';
 import { DEFAULT_PATHS } from '../constants/paths';
 
@@ -122,7 +123,8 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
 
   // Local states
   const [repoId, setRepoId] = useState('');
-  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadPending, setDownloadPending] = useState(false);
+  const isDownloading = downloadPending || hfStatus === HFStatus.DOWNLOADING;
   const [finalStatus, setFinalStatus] = useState(null);
   const [showTokenSection, setShowTokenSection] = useState(false);
   const [showTokenPopup, setShowTokenPopup] = useState(false);
@@ -193,7 +195,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
       return;
     }
 
-    setIsDownloading(true);
+    setDownloadPending(true);
     try {
       const trimmedRepoId = repoId.trim();
       const result = await controlHfServer('download', trimmedRepoId, 'model');
@@ -209,7 +211,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
       console.error('Error downloading policy:', error);
       toast.error(`Failed to download policy: ${error.message}`);
     } finally {
-      setIsDownloading(false);
+      setDownloadPending(false);
     }
   };
 
@@ -235,10 +237,8 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
   // Track HF status updates
   useEffect(() => {
     if (hfStatus === HFStatus.DOWNLOADING) {
-      setIsDownloading(true);
       setFinalStatus(null);
     } else if (hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED) {
-      setIsDownloading(false);
       setFinalStatus(hfStatus);
     }
   }, [hfStatus]);
@@ -248,7 +248,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
     if (!isOpen) {
       setRepoId('');
       setRepoValidation({ isValid: false, message: '' });
-      setIsDownloading(false);
+      setDownloadPending(false);
       setFinalStatus(null);
       setShowTokenSection(false);
     }
@@ -378,6 +378,9 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                       </div>
                     )}
                   </div>
+                  {isDownloading && (
+                    <TransferProgress operation="download" repoType="model" repoId={repoId.trim()} />
+                  )}
                 </div>
 
                 {/* Token Registration Section (Collapsible) */}

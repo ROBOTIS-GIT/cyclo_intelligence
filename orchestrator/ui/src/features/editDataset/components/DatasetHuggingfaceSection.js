@@ -32,6 +32,7 @@ import useWorkspaceMount from '../../../hooks/useWorkspaceMount';
 import FileBrowserModal from '../../../components/FileBrowserModal';
 import TokenInputPopup from '../../../components/TokenInputPopup';
 import SectionSelector from './SectionSelector';
+import TransferProgress from '../../../components/TransferProgress';
 import { DEFAULT_PATHS, HF_ENDPOINT_PRESETS } from '../../../constants/paths';
 import HFStatus from '../../../constants/HFStatus';
 import { mapWorkspacePathToHost } from '../../../utils/workspacePath';
@@ -167,7 +168,6 @@ const HuggingfaceSection = () => {
   const hfRepoIdUpload = useSelector((state) => state.editDataset.hfRepoIdUpload);
   const hfRepoIdDownload = useSelector((state) => state.editDataset.hfRepoIdDownload);
   const hfStatus = useSelector((state) => state.editDataset.hfStatus);
-  const uploadStatus = useSelector((state) => state.editDataset.uploadStatus);
   const hfActiveEndpoint = useSelector((state) => state.editDataset.hfActiveEndpoint);
   const hfEndpoints = useSelector((state) => state.editDataset.hfEndpoints);
 
@@ -209,8 +209,10 @@ const HuggingfaceSection = () => {
   }, [downloadType, downloadModelBackend]);
 
   const [showHfDownloadDirBrowserModal, setShowHfDownloadDirBrowserModal] = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
-  const [isDownloading, setIsDownloading] = useState(false);
+  const [uploadPending, setUploadPending] = useState(false);
+  const isUploading = uploadPending || hfStatus === HFStatus.UPLOADING;
+  const [downloadPending, setDownloadPending] = useState(false);
+  const isDownloading = downloadPending || hfStatus === HFStatus.DOWNLOADING;
   const [showHfLocalDirBrowserModal, setShowHfLocalDirBrowserModal] = useState(false);
   const [userIdList, setUserIdList] = useState([]);
   const [showTokenPopup, setShowTokenPopup] = useState(false);
@@ -528,7 +530,7 @@ const HuggingfaceSection = () => {
         return;
       }
 
-      setIsUploading(true);
+      setUploadPending(true);
       try {
         const repoId = resolveFullRepoId(hfRepoIdUpload);
         if (!repoId.includes('/')) {
@@ -536,7 +538,7 @@ const HuggingfaceSection = () => {
             'No HuggingFace user ID is selected. Either pick one from the dropdown ' +
               'or type the full owner/name (e.g. my-org/my-dataset).'
           );
-          setIsUploading(false);
+          setUploadPending(false);
           return;
         }
         const localDir = hfLocalDirUpload.trim();
@@ -553,7 +555,7 @@ const HuggingfaceSection = () => {
         console.error(`Error uploading ${uploadType}:`, error);
         toast.error(`Failed to upload ${uploadType}: ${error.message}`);
       } finally {
-        setIsUploading(false);
+        setUploadPending(false);
       }
     },
 
@@ -570,7 +572,7 @@ const HuggingfaceSection = () => {
         return;
       }
 
-      setIsDownloading(true);
+      setDownloadPending(true);
       try {
         const repoId = resolveFullRepoId(hfRepoIdDownload);
         if (!repoId.includes('/')) {
@@ -578,7 +580,7 @@ const HuggingfaceSection = () => {
             'No HuggingFace user ID is selected. Either pick one from the dropdown ' +
               'or type the full owner/name (e.g. my-org/my-dataset).'
           );
-          setIsDownloading(false);
+          setDownloadPending(false);
           return;
         }
         const result = await controlHfServer(
@@ -595,7 +597,7 @@ const HuggingfaceSection = () => {
         console.error(`Error downloading ${downloadType}:`, error);
         toast.error(`Failed to download ${downloadType}: ${error.message}`);
       } finally {
-        setIsDownloading(false);
+        setDownloadPending(false);
       }
     },
     cancelOperation: async () => {
@@ -666,13 +668,8 @@ const HuggingfaceSection = () => {
   useEffect(() => {
     if (hfStatus === HFStatus.UPLOADING) {
       setActiveSection(SECTION_NAME.UPLOAD);
-      setIsUploading(true);
     } else if (hfStatus === HFStatus.DOWNLOADING) {
       setActiveSection(SECTION_NAME.DOWNLOAD);
-      setIsDownloading(true);
-    } else {
-      setIsUploading(false);
-      setIsDownloading(false);
     }
   }, [hfStatus]);
 
@@ -1033,25 +1030,8 @@ const HuggingfaceSection = () => {
                       {!isUploading && hfStatus}
                     </span>
                   </div>
-
-                  {/* Upload Progress Bar */}
-                  {isUploading && (
-                    <div className="w-full">
-                      <div className="flex flex-row items-center justify-between mb-1">
-                        <span className="text-sm text-gray-500">
-                          {uploadStatus.current}/{uploadStatus.total}
-                        </span>
-                        <span className="text-sm text-gray-500">{uploadStatus.percentage}%</span>
-                      </div>
-                      <div className="w-full bg-gray-200 rounded-full h-2">
-                        <div
-                          className="bg-blue-600 h-2 rounded-full transition-all duration-300 ease-out"
-                          style={{ width: `${uploadStatus.percentage}%` }}
-                        ></div>
-                      </div>
-                    </div>
-                  )}
                 </div>
+                {isUploading && <TransferProgress operation="upload" />}
               </div>
             </div>
           )}
@@ -1281,6 +1261,7 @@ const HuggingfaceSection = () => {
                     )}
                   </div>
                 </div>
+                {isDownloading && <TransferProgress operation="download" />}
               </div>
             </div>
           )}
