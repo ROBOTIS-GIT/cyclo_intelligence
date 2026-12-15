@@ -60,6 +60,11 @@ float64 initial_pose_sync_duration_s
 # Empty values preserve legacy checkpoint-based policy detection and {}.
 string policy_id
 string policy_parameters_json
+# START/RESUME: delegate automatic source-handoff resume to Orchestrator.
+# RESUME with a token is conditional: it cannot override source readiness or
+# revive a handoff cancelled by an explicit Pause/Stop/Unload.
+bool orchestrated_handoff
+string handoff_token
 ---
 bool success
 string message
@@ -88,3 +93,7 @@ int32 observed_chunk_size
 bool loaded_initial_pose_sync
 float64 loaded_initial_pose_sync_duration_s
 string runtime_error
+# Nonempty only while a coordinated handoff is paused and awaiting approval.
+bool orchestrated_handoff
+string handoff_token
+bool handoff_ready

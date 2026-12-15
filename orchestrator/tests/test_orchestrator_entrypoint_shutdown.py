@@ -48,7 +48,7 @@ def _signal_namespace():
     ('orchestrator/orchestrator/orchestrator_node.py', 'OrchestratorNode',
      ['monitor', 'executor', 'node', 'context']),
     ('cyclo_data/cyclo_data/cyclo_data_node.py', 'CycloDataNode',
-     ['recording', 'hub', 'conversion', 'executor', 'node', 'context']),
+     ['recording', 'inference_recording', 'hub', 'conversion', 'transcoder', 'executor', 'node', 'context']),
 ])
 @pytest.mark.parametrize('context_closed', [False, True])
 @pytest.mark.parametrize('spin_error', [
@@ -100,6 +100,8 @@ def test_entrypoint_shutdown(monkeypatch, path, node_class, cleanup,
         _hub=SimpleNamespace(shutdown=lambda: calls.append('hub')),
         _conversion=SimpleNamespace(shutdown=lambda: calls.append('conversion')),
         _recording=SimpleNamespace(shutdown=lambda: calls.append('recording')),
+        _inference_recording=SimpleNamespace(shutdown=lambda: calls.append('inference_recording')),
+        _transcoder=SimpleNamespace(shutdown=lambda **kw: calls.append('transcoder')),
         destroy_node=lambda: calls.append('node'),
         create_timer=Mock(return_value=SimpleNamespace(cancel=Mock())),
         state_callback_group=object(),
@@ -188,8 +190,10 @@ def test_data_signal_teardown_runs_with_live_context_before_executor_shutdown(mo
     node = SimpleNamespace(
         create_timer=create_timer, state_callback_group=state_group,
         _recording=SimpleNamespace(shutdown=stop_recording),
+        _inference_recording=SimpleNamespace(shutdown=lambda: calls.append('inference_recording')),
         _hub=SimpleNamespace(shutdown=lambda: calls.append('hub')),
         _conversion=SimpleNamespace(shutdown=lambda: calls.append('conversion')),
+        _transcoder=SimpleNamespace(shutdown=lambda **kw: calls.append('transcoder')),
         destroy_node=lambda: calls.append('node'),
     )
     executor = SimpleNamespace(add_node=Mock(), spin=spin, spin_once=spin_once,
@@ -205,7 +209,7 @@ def test_data_signal_teardown_runs_with_live_context_before_executor_shutdown(mo
     }
     _compile_main('cyclo_data/cyclo_data/cyclo_data_node.py', namespace)
     namespace['main']()
-    assert calls == ['recording', 'hub', 'conversion', 'executor', 'node', 'context']
+    assert calls == ['recording', 'inference_recording', 'hub', 'conversion', 'transcoder', 'executor', 'node', 'context']
     assert handlers == originals
 
 
@@ -250,8 +254,10 @@ def test_data_shutdown_keeps_executor_dispatching_delayed_stop(monkeypatch, clos
     node = SimpleNamespace(
         create_timer=Mock(return_value=SimpleNamespace(cancel=Mock())), state_callback_group=object(),
         _recording=SimpleNamespace(shutdown=stop_recording),
+        _inference_recording=SimpleNamespace(shutdown=lambda: calls.append('inference_recording')),
         _hub=SimpleNamespace(shutdown=lambda: calls.append('hub')),
         _conversion=SimpleNamespace(shutdown=lambda: calls.append('conversion')),
+        _transcoder=SimpleNamespace(shutdown=lambda **kw: calls.append('transcoder')),
         destroy_node=lambda: calls.append('node'), get_logger=lambda: Mock(),
     )
     namespace = {'rclpy': SimpleNamespace(init=Mock(), ok=lambda: not context['closed'],
@@ -263,7 +269,7 @@ def test_data_shutdown_keeps_executor_dispatching_delayed_stop(monkeypatch, clos
             namespace['main']()
     else:
         namespace['main']()
-    assert calls == ['recording', 'hub', 'conversion', 'executor', 'node']
+    assert calls == ['recording', 'inference_recording', 'hub', 'conversion', 'transcoder', 'executor', 'node']
     assert handlers == originals
 
 
@@ -299,6 +305,8 @@ def test_data_context_shutdown_exception_is_not_lost_in_executor_task(monkeypatc
     node = SimpleNamespace(
         create_timer=lambda period, cb, **kw: (callbacks.append(cb) or SimpleNamespace(cancel=Mock())),
         state_callback_group=object(), _recording=SimpleNamespace(shutdown=Mock()),
+        _inference_recording=SimpleNamespace(shutdown=Mock()),
+        _transcoder=SimpleNamespace(shutdown=Mock()),
         _hub=SimpleNamespace(shutdown=Mock()), _conversion=SimpleNamespace(shutdown=Mock()),
         destroy_node=Mock(), get_logger=lambda: Mock(),
     )
@@ -323,6 +331,8 @@ def test_data_setup_failure_restores_handlers_and_closes_context(monkeypatch, fa
 
     node = SimpleNamespace(
         _recording=SimpleNamespace(shutdown=Mock()), _hub=SimpleNamespace(shutdown=Mock()),
+        _inference_recording=SimpleNamespace(shutdown=Mock()),
+        _transcoder=SimpleNamespace(shutdown=Mock()),
         _conversion=SimpleNamespace(shutdown=Mock()), destroy_node=Mock())
     executors = ModuleType('rclpy.executors')
     executors.MultiThreadedExecutor = lambda **kwargs: fail()
@@ -365,6 +375,8 @@ def test_data_joins_spinner_before_destroying_executor_guards(monkeypatch, signu
     monkeypatch.setitem(sys.modules, 'rclpy.executors', executors)
     node = SimpleNamespace(
         _recording=SimpleNamespace(shutdown=Mock()), _hub=SimpleNamespace(shutdown=Mock()),
+        _inference_recording=SimpleNamespace(shutdown=Mock()),
+        _transcoder=SimpleNamespace(shutdown=Mock()),
         _conversion=SimpleNamespace(shutdown=Mock()), destroy_node=Mock())
     namespace = {'rclpy': SimpleNamespace(init=Mock(), ok=lambda: not closed,
                  try_shutdown=lambda: closed.append(True)), 'CycloDataNode': lambda: node,
@@ -394,6 +406,8 @@ def test_data_thread_start_failure_keeps_original_error_and_destroys_node(monkey
     monkeypatch.setitem(sys.modules, 'rclpy.executors', executors)
     node = SimpleNamespace(
         _recording=SimpleNamespace(shutdown=Mock()), _hub=SimpleNamespace(shutdown=Mock()),
+        _inference_recording=SimpleNamespace(shutdown=Mock()),
+        _transcoder=SimpleNamespace(shutdown=Mock()),
         _conversion=SimpleNamespace(shutdown=Mock()), destroy_node=Mock())
     namespace = {'rclpy': SimpleNamespace(init=Mock(), ok=lambda: not closed,
                  try_shutdown=lambda: closed.append(True)), 'CycloDataNode': lambda: node,

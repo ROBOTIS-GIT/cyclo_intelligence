@@ -2,6 +2,14 @@
 Changelog for package cyclo-ui
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.0 (2026-12-15)
+------------------
+* Combined the Record and Inference tabs in Record & Inference, with resizable camera and monitor panels, drag-to-reorder camera views, and local recording audio cues.
+* Removed Try Results. Added an optional Record checkbox for Real Robot Deploy; the Record tab still controls manual capture.
+* Added deletion with episode renumbering in Review Episodes and editable dataset names in Convert Dataset.
+* Aligned the Apps, Manager and Intelligence shortcuts with Cyclo Manager when browsing from another device.
+* Contributors: Taehyeong Kim
+
 1.5.1 (2026-11-16)
 ------------------
 * Updated evaluation UI regression coverage to use the W2 robot identifier.

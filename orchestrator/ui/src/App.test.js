@@ -36,19 +36,16 @@ jest.mock('./pages/HomePage', () => {
   };
 });
 
-jest.mock('./pages/RecordPage', () => {
+jest.mock('./pages/OperationWorkspace', () => {
   const React = require('react');
-  return function MockRecordPage() {
-    return React.createElement('div', null, 'Record Page');
+  return function MockOperationWorkspace() {
+    return React.createElement('input', { 'aria-label': 'Workspace draft', defaultValue: 'persistent' });
   };
 });
 
-jest.mock('./pages/InferencePage', () => {
-  const React = require('react');
-  return function MockInferencePage() {
-    return React.createElement('div', null, 'Inference Page');
-  };
-});
+jest.mock('./contexts/PolicyCatalogContext', () => ({
+  PolicyCatalogProvider: ({ children }) => children,
+}));
 
 jest.mock('./pages/TrainingPage', () => {
   const React = require('react');
@@ -103,6 +100,21 @@ jest.mock('./utils/rosConnectionManager', () => ({
 }));
 
 test('renders the Cyclo Intelligence shell navigation for regular pages', () => {
+  const originalLocation = Object.getOwnPropertyDescriptor(window, 'location');
+  Object.defineProperty(window, 'location', { configurable: true, value: new URL('http://robot.local:7080') });
+  try {
+    render(<Provider store={store}><ThemeProvider><App /></ThemeProvider></Provider>);
+    expect(screen.getByRole('link', { name: 'Apps' }))
+      .toHaveAttribute('href', 'http://robot.local:3000/app');
+    expect(screen.getByRole('link', { name: 'Cyclo Manager' }))
+      .toHaveAttribute('href', 'http://robot.local:3000/dashboard');
+    expect(screen.getByRole('button', { name: 'Cyclo Intelligence' })).toHaveTextContent(/^I$/);
+  } finally {
+    Object.defineProperty(window, 'location', originalLocation);
+  }
+});
+
+test('shows the supported workflow entries', () => {
   render(
     <Provider store={store}>
       <ThemeProvider>
@@ -111,12 +123,11 @@ test('renders the Cyclo Intelligence shell navigation for regular pages', () => 
     </Provider>
   );
 
-  expect(screen.getByRole('button', { name: 'Cyclo Intelligence' }))
-    .toBeInTheDocument();
   expect(screen.getByLabelText('Cyclo Intelligence navigation'))
     .toBeInTheDocument();
-  expect(screen.getByRole('button', { name: /Inference/i }))
-    .toBeInTheDocument();
+  const workspaceButton = screen.getByRole('button', { name: 'Record & Inference' });
+  expect(workspaceButton).toHaveAttribute('title', 'Record & Inference');
+  expect(workspaceButton).toHaveTextContent(/^Record\s*Inference$/);
   expect(screen.getByRole('button', { name: 'Autonomy Studio' }))
     .toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'BT Manager' }))
@@ -124,6 +135,18 @@ test('renders the Cyclo Intelligence shell navigation for regular pages', () => 
   expect(screen.queryByRole('button', { name: 'Nav' }))
     .not.toBeInTheDocument();
   expect(screen.getByText('Home Page')).toBeInTheDocument();
+});
+
+test('legacy record and inference page IDs share one mounted workspace', () => {
+  act(() => store.dispatch(moveToPage(PageType.RECORD)));
+  const view = render(<Provider store={store}><ThemeProvider><App /></ThemeProvider></Provider>);
+  const draft = screen.getByLabelText('Workspace draft');
+  act(() => store.dispatch(moveToPage(PageType.INFERENCE)));
+  expect(screen.getByLabelText('Workspace draft')).toBe(draft);
+  expect(screen.queryByRole('button', { name: 'Record' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Inference' })).not.toBeInTheDocument();
+  view.unmount();
+  act(() => store.dispatch(moveToPage(PageType.HOME)));
 });
 
 test('orders the Cyclo Intelligence navigation into workflow sections', () => {
@@ -138,10 +161,9 @@ test('orders the Cyclo Intelligence navigation into workflow sections', () => {
   const navigation = within(screen.getByLabelText('Cyclo Intelligence navigation'));
   const pageButtons = [
     'Home',
-    'Record',
+    'Record & Inference',
     'Data Tools',
     'Training Guide',
-    'Inference',
     'Autonomy Studio',
   ].map((name) => navigation.getByRole('button', { name }));
 
@@ -151,7 +173,7 @@ test('orders the Cyclo Intelligence navigation into workflow sections', () => {
   });
 
   const separator = navigation.getByRole('separator', { name: 'Navigation sections' });
-  expect(navigation.getByRole('button', { name: 'Inference' }).nextElementSibling)
+  expect(navigation.getByRole('button', { name: 'Training Guide' }).nextElementSibling)
     .toBe(separator);
   expect(separator.nextElementSibling)
     .toBe(navigation.getByRole('button', { name: 'Autonomy Studio' }));

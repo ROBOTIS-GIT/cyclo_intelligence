@@ -8,11 +8,14 @@
 
 """Per-camera raw-spool recorder for recording format v2.
 
-Recording-time work is intentionally tiny: the ROS callback copies the
-CompressedImage payload into a bounded queue, and the camera video worker
+Recording-time work is intentionally tiny: the ROS callback enqueues immutable
+CompressedImage bytes, and the camera video worker
 appends those JPEG bytes to ``videos/<cam>.mjpeg.tmp``. ffmpeg and
 Parquet writes stay off the video hot path so pipe backpressure and
 pyarrow warm-up cannot make the camera queue backlog.
+
+Concurrent recording sessions share one camera subscription and one payload
+copy per frame, but retain independent monitored queues and disk writers.
 
 On STOP, writers are drained and the raw MJPEG spool is left on disk as
 ``videos/<cam>.mjpeg.tmp`` so the service response is not blocked by
@@ -269,8 +272,10 @@ class VideoRecorder:
         callback_group: Optional[CallbackGroup] = None,
         ffmpeg_bin: str = "ffmpeg",
         framerate_hint: int = 30,
+        camera_source=None,
     ) -> None:
         self._node = node
+        self._camera_source = camera_source
         self._cameras_spec = dict(cameras)
         self._cb_group = callback_group or ReentrantCallbackGroup()
         self._ffmpeg_bin = shutil.which(ffmpeg_bin) or ffmpeg_bin
@@ -429,7 +434,9 @@ class VideoRecorder:
                     f"{stream.mp4_path.name} (raw spool)"
                 )
 
-            self._recording_active.set()
+            with self._callback_cond:
+                self._recording_started_monotonic_ns = time.monotonic_ns()
+                self._recording_active.set()
 
     def stop_episode(self) -> Dict[str, Dict[str, object]]:
         """Drain workers, close sidecars, leave remux work to the background."""
@@ -517,14 +524,15 @@ class VideoRecorder:
                 metadata_queue=Queue(),
             )
             self._reset_camera_monitor_state(stream, time.monotonic_ns())
-            stream.subscription = self._node.create_subscription(
-                CompressedImage,
-                topic,
-                lambda msg, s=stream: self._on_frame(s, msg),
-                _SUB_QOS,
-                callback_group=self._cb_group,
-            )
             self._streams[cam_name] = stream
+            if self._camera_source is not None:
+                stream.subscription = self._camera_source.subscribe(
+                    topic, lambda frame, s=stream: self._on_frame(
+                        s, frame.message, shared_frame=frame), _SUB_QOS)
+            else:
+                stream.subscription = self._node.create_subscription(
+                    CompressedImage, topic, lambda msg, s=stream: self._on_frame(s, msg),
+                    _SUB_QOS, callback_group=self._cb_group)
             self._node.get_logger().info(
                 f"VideoRecorder: {cam_name} <- {topic} subscribed (idle)"
             )
@@ -888,21 +896,25 @@ class VideoRecorder:
         for stream in self._streams.values():
             if stream.subscription is not None:
                 try:
-                    self._node.destroy_subscription(stream.subscription)
+                    if getattr(self, '_camera_source', None) is not None:
+                        self._camera_source.unsubscribe(stream.subscription)
+                    else:
+                        self._node.destroy_subscription(stream.subscription)
                 except Exception:  # pragma: no cover - destroy is best-effort
                     pass
                 stream.subscription = None
         self._streams.clear()
 
-    def _on_frame(self, stream: _CameraStream, msg: CompressedImage) -> None:
-        callback_enter_ns = self._now_ns()
-        recv_monotonic_ns = time.monotonic_ns()
+    def _on_frame(self, stream: _CameraStream, msg: CompressedImage, *, shared_frame=None) -> None:
+        detailed = self._diagnostics_enabled
+        callback_enter_ns = self._now_ns() if detailed else None
+        recv_monotonic_ns = shared_frame.monotonic_ns if shared_frame is not None else time.monotonic_ns()
         header_ns = (
             int(msg.header.stamp.sec) * 1_000_000_000
             + int(msg.header.stamp.nanosec)
         )
         header_read_ns = self._now_ns()
-        recv_ns = header_read_ns
+        recv_ns = shared_frame.received_ns if shared_frame is not None else header_read_ns
         header_minus_recv_ns = header_ns - recv_ns
         self._note_camera_monitor_sample(
             stream,
@@ -913,13 +925,17 @@ class VideoRecorder:
         with self._callback_cond:
             if not self._recording_active.is_set():
                 return
+            if shared_frame is not None and (
+                    self._streams.get(stream.name) is not stream or
+                    recv_monotonic_ns < self._recording_started_monotonic_ns):
+                return  # A delayed callback must not enter a later episode.
             self._active_callbacks += 1
         try:
             with stream.state_lock:
                 stream.frames_received += 1
-            bytes_copy_start_ns = self._now_ns()
-            data = bytes(msg.data)
-            bytes_copy_done_ns = self._now_ns()
+            bytes_copy_start_ns = self._now_ns() if detailed else None
+            data = shared_frame.data if shared_frame is not None else bytes(msg.data)
+            bytes_copy_done_ns = self._now_ns() if detailed else None
             if len(data) < 2 or data[:2] != _JPEG_SOI:
                 with stream.state_lock:
                     stream.frames_dropped_invalid += 1
@@ -937,21 +953,20 @@ class VideoRecorder:
                 "queue_size_before": queue_size_before,
                 "queue_size_after": queue_size_before,
                 "frame_size_bytes": len(data),
-            }
+            } if detailed else None
             queue_items_after = (
                 -1 if queue_size_before < 0 else queue_size_before + 1
             )
             self._note_callback_enqueue(
                 stream,
                 frame_size=len(data),
-                enqueue_wait_ns=(
-                    self._now_ns() - diagnostics["enqueue_start_ns"]
-                ),
+                enqueue_wait_ns=self._now_ns() - enqueue_start_ns,
                 queue_items_after=queue_items_after,
             )
             stream.queue.put((data, header_ns, recv_ns, diagnostics))
-            diagnostics["enqueue_done_ns"] = self._now_ns()
-            diagnostics["queue_size_after"] = queue_items_after
+            if diagnostics is not None:
+                diagnostics["enqueue_done_ns"] = self._now_ns()
+                diagnostics["queue_size_after"] = queue_items_after
         finally:
             with self._callback_cond:
                 self._active_callbacks -= 1
@@ -965,8 +980,8 @@ class VideoRecorder:
             if item is None:
                 return
 
-            video_dequeue_ns = self._now_ns()
             data, header_ns, recv_ns, diagnostics = item
+            video_dequeue_ns = self._now_ns() if diagnostics is not None else None
             self._note_callback_dequeue(stream, len(data))
             with stream.state_lock:
                 if stream.first_recv_ns is None:
@@ -977,21 +992,10 @@ class VideoRecorder:
                 "frame_index": next_index,
                 "header_stamp_ns": header_ns,
                 "recv_ns": recv_ns,
-                "callback_enter_ns": diagnostics["callback_enter_ns"],
-                "header_read_ns": diagnostics["header_read_ns"],
-                "bytes_copy_start_ns": diagnostics["bytes_copy_start_ns"],
-                "bytes_copy_done_ns": diagnostics["bytes_copy_done_ns"],
-                "enqueue_start_ns": diagnostics["enqueue_start_ns"],
-                "enqueue_done_ns": diagnostics.get(
-                    "enqueue_done_ns", diagnostics["enqueue_start_ns"]
-                ),
-                "video_dequeue_ns": video_dequeue_ns,
-                "queue_size_before": diagnostics["queue_size_before"],
-                "queue_size_after": diagnostics.get(
-                    "queue_size_after", diagnostics["queue_size_before"]
-                ),
-                "frame_size_bytes": diagnostics["frame_size_bytes"],
             }
+            if diagnostics is not None:
+                metadata.update(diagnostics)
+                metadata["video_dequeue_ns"] = video_dequeue_ns
             raw_queue_size_before = self._queue_size(stream.raw_queue)
             raw_queue_items_after = (
                 -1 if raw_queue_size_before < 0 else raw_queue_size_before + 1
@@ -1009,7 +1013,7 @@ class VideoRecorder:
                 if item is None:
                     self._write_raw_sentinel(stream)
                     return
-                raw_dequeue_ns = self._now_ns()
+                raw_dequeue_ns = self._now_ns() if self._diagnostics_enabled else None
                 data, metadata = item
                 self._note_raw_dequeue(stream, len(data))
                 fd = stream.raw_fd
@@ -1038,23 +1042,21 @@ class VideoRecorder:
                     )
 
                 metadata_queue_size_before = self._queue_size(stream.metadata_queue)
-                metadata_enqueue_start_ns = self._now_ns()
-                metadata.update({
-                    "raw_dequeue_ns": raw_dequeue_ns,
-                    "raw_write_start_ns": raw_write_start_ns,
-                    "raw_write_done_ns": raw_write_done_ns,
-                    "metadata_enqueue_start_ns": metadata_enqueue_start_ns,
-                    "metadata_enqueue_done_ns": metadata_enqueue_start_ns,
-                    "metadata_queue_size_before": metadata_queue_size_before,
-                    "metadata_queue_size_after": (
-                        -1 if metadata_queue_size_before < 0
-                        else metadata_queue_size_before + 1
-                    ),
-                })
                 metadata_queue_items_after = (
                     -1 if metadata_queue_size_before < 0
                     else metadata_queue_size_before + 1
                 )
+                if self._diagnostics_enabled:
+                    metadata_enqueue_start_ns = self._now_ns()
+                    metadata.update({
+                        "raw_dequeue_ns": raw_dequeue_ns,
+                        "raw_write_start_ns": raw_write_start_ns,
+                        "raw_write_done_ns": raw_write_done_ns,
+                        "metadata_enqueue_start_ns": metadata_enqueue_start_ns,
+                        "metadata_enqueue_done_ns": metadata_enqueue_start_ns,
+                        "metadata_queue_size_before": metadata_queue_size_before,
+                        "metadata_queue_size_after": metadata_queue_items_after,
+                    })
                 self._note_metadata_enqueue(
                     stream, queue_items_after=metadata_queue_items_after,
                 )
@@ -1150,7 +1152,8 @@ class VideoRecorder:
                 if item is None:
                     flush()
                     return
-                item["metadata_dequeue_ns"] = self._now_ns()
+                if stream.diagnostics_writer is not None:
+                    item["metadata_dequeue_ns"] = self._now_ns()
                 rows.append(item)
                 if len(rows) >= BATCH:
                     flush()

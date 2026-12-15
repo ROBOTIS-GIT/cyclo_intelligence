@@ -36,6 +36,7 @@ const initialState = {
   videoSegments: [],
   videoServerPort: CYCLO_VIDEO_SERVER_PORT,
   bagPath: null,
+  episodeRevision: '',
 
   // Frame metadata
   frameIndices: [],
@@ -111,6 +112,7 @@ const replaySlice = createSlice({
       state.videoSegments = data.video_segments || [];
       state.videoServerPort = data.video_server_port || CYCLO_VIDEO_SERVER_PORT;
       state.bagPath = data.bag_path || null;
+      state.episodeRevision = data.episode_revision || '';
       state.frameIndices = data.frame_indices || [];
       state.frameTimestamps = data.frame_timestamps || [];
       state.jointTimestamps = data.joint_timestamps || [];

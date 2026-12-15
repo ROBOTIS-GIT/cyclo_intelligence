@@ -10,7 +10,7 @@
 
 The cyclo_data node (see cyclo_data/cyclo_data_node.py) advertises the
 data-plane services under /data/*. This client is the orchestrator-side
-counterpart: one object that owns the five clients and offers typed
+counterpart: one object that owns the service clients and offers typed
 per-operation methods.
 
 Wiring status (Step 3 Part C is split into three sub-commits):
@@ -22,10 +22,9 @@ Wiring status (Step 3 Part C is split into three sub-commits):
   * Part C3: obsolete enum values / legacy srv types are retired.
 
 Design notes:
-  * All calls are call_async + future.result(timeout). The service
-    bodies in cyclo_data are cheap (validation + enqueue), so a short
-    timeout is enough; actual heavy work is observed via
-    DataOperationStatus topic.
+  * Calls use call_async with bounded waits. A timeout does not cancel
+    remote work. Recording commands reconcile by receipt ID rather than
+    resubmitting; background archive completion is observed separately.
   * Clients use a ReentrantCallbackGroup by default so the caller may
     live inside another ROS 2 service callback without deadlocking.
   * Missing cyclo_data node is surfaced as (False, "service unavailable")
@@ -35,9 +34,11 @@ Design notes:
 from dataclasses import dataclass
 import logging
 import threading
+import uuid
 from typing import Optional
 
 from interfaces.msg import TaskInfo
+from shared.recording_contract import MANUAL_RECORDING, INFERENCE_RECORDING
 from interfaces.srv import (
     EditDataset,
     GetConversionStatus,
@@ -54,7 +55,8 @@ logger = logging.getLogger(__name__)
 
 
 SERVICE_NAMES = {
-    'recording': '/data/recording',
+    'recording': MANUAL_RECORDING.service,
+    'inference_recording': INFERENCE_RECORDING.service,
     'convert': '/data/convert',
     'convert_status': '/data/convert/status',
     'hub': '/data/hub',
@@ -74,6 +76,8 @@ class CallResult:
     # Callers inspect it via `result.response.<field>` when they need
     # job_id / status / affected_count / etc.
     response: object = None
+    request_id: str = ''
+    outcome_unknown: bool = False
 
 
 class CycloDataClient:
@@ -84,6 +88,9 @@ class CycloDataClient:
 
         self._recording = node.create_client(
             RecordingCommand, SERVICE_NAMES['recording'],
+            callback_group=self._cb_group)
+        self._inference_recording = node.create_client(
+            RecordingCommand, SERVICE_NAMES['inference_recording'],
             callback_group=self._cb_group)
         self._convert = node.create_client(
             StartConversion, SERVICE_NAMES['convert'],
@@ -111,16 +118,55 @@ class CycloDataClient:
         urdf_path: str = '',
         segment_index: int = 0,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        *, inference: bool = False,
     ) -> CallResult:
         req = RecordingCommand.Request()
         req.command = command
+        req.request_id = str(uuid.uuid4())
         if task_info is not None:
             req.task_info = task_info
         req.robot_type = robot_type
         req.topics = list(topics or [])
         req.urdf_path = urdf_path
         req.segment_index = int(segment_index)
-        return self._call(self._recording, req, timeout_sec, 'recording')
+        client = self._inference_recording if inference else self._recording
+        label = 'inference_recording' if inference else 'recording'
+        if not client.wait_for_service(timeout_sec=0.0):
+            return CallResult(False, f'cyclo_data {label} service unavailable')
+        try:
+            result = self._call(client, req, timeout_sec, label)
+        except Exception as exc:
+            logger.warning('Recording transport raised; querying receipt: %s', exc)
+            return self.query_recording_result(req.request_id, inference=inference)
+        if result.response is None:
+            return self.query_recording_result(req.request_id, inference=inference)
+        return self._recording_result(req.request_id, result)
+
+    def query_recording_result(self, request_id, timeout_sec=1.0, *, inference=False):
+        req = RecordingCommand.Request()
+        req.command = RecordingCommand.Request.GET_RESULT
+        req.request_id = request_id
+        try:
+            client = self._inference_recording if inference else self._recording
+            label = 'inference_recording' if inference else 'recording'
+            result = self._call(client, req, timeout_sec, label)
+        except Exception as exc:
+            result = CallResult(False, f'Recording receipt query failed: {exc}')
+        return self._recording_result(request_id, result)
+
+    @staticmethod
+    def _recording_result(request_id, result):
+        response = result.response
+        state = getattr(response, 'command_state', '')
+        known = (getattr(response, 'request_id', '') == request_id
+                 and state in ('completed', 'rejected'))
+        return CallResult(
+            success=known and state == 'completed' and result.success,
+            message=result.message if known else (
+                f'Recording outcome unconfirmed ({request_id}); '
+                f'command was not replayed: {result.message}'),
+            response=response if known else None,
+            request_id=request_id, outcome_unknown=not known)
 
     def start_conversion(
         self,
@@ -138,6 +184,7 @@ class CycloDataClient:
         selected_action_topics=None,
         selected_joints=None,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        conversion_output_name: str = '',
     ) -> CallResult:
         req = StartConversion.Request()
         req.dataset_path = dataset_path
@@ -153,6 +200,7 @@ class CycloDataClient:
         # side also interprets it as 'run both' (legacy UI safety).
         req.convert_v21 = bool(convert_v21)
         req.convert_v30 = bool(convert_v30)
+        req.conversion_output_name = conversion_output_name
 
         # Selection knobs — flatten dicts into the parallel-array shape
         # ROS2 srv requires.
