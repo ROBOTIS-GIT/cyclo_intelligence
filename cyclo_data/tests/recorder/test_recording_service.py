@@ -93,10 +93,6 @@ _stub_module(
     RecordingStatus=_RecordingStatus,
 )
 _stub_module("interfaces.srv", RecordingCommand=_RecordingCommand, EditDataset=_EditDataset)
-_stub_module("cyclo_data.recorder.camera_info_snapshot", CameraInfoSnapshot=_Dummy)
-_stub_module("cyclo_data.recorder.rosbag_control", RosbagControl=_Dummy)
-_stub_module("cyclo_data.recorder.transcoder", TranscodeWorker=_Dummy)
-_stub_module("cyclo_data.recorder.video_recorder", VideoRecorder=_Dummy)
 _stub_module("huggingface_hub", HfApi=_Dummy)
 _stub_module(
     "cyclo_data.hub.progress_tracker",
@@ -105,21 +101,23 @@ _stub_module(
 )
 _stub_module("psutil", cpu_percent=lambda interval=None: 0.0)
 
-import cyclo_data.services.recording_service as recording_service_module  # noqa: E402
-from cyclo_data.services.recording_service import RecordingService  # noqa: E402
-from cyclo_data.services.edit_service import EditService  # noqa: E402
+# Service tests do not create ROS subscriptions or writers. Restore the real
+# modules after import so the recorder tests can exercise their implementations.
+with pytest.MonkeyPatch.context() as _imports:
+    for _name, _class in (
+        ("camera_info_snapshot", "CameraInfoSnapshot"),
+        ("camera_source", "CameraSource"),
+        ("rosbag_control", "RosbagControl"),
+        ("transcoder", "TranscodeWorker"),
+        ("video_recorder", "VideoRecorder"),
+    ):
+        _module = ModuleType(f"cyclo_data.recorder.{_name}")
+        setattr(_module, _class, _Dummy)
+        _imports.setitem(sys.modules, _module.__name__, _module)
 
-for _module_name in (
-    "cyclo_data.recorder.camera_info_snapshot",
-    "cyclo_data.recorder.rosbag_control",
-    "cyclo_data.recorder.transcoder",
-    "cyclo_data.recorder.video_recorder",
-):
-    sys.modules.pop(_module_name, None)
-    _parent_name, _attr_name = _module_name.rsplit(".", 1)
-    _parent = sys.modules.get(_parent_name)
-    if _parent is not None and hasattr(_parent, _attr_name):
-        delattr(_parent, _attr_name)
+    import cyclo_data.services.recording_service as recording_service_module  # noqa: E402
+    from cyclo_data.services.recording_service import RecordingService  # noqa: E402
+    from cyclo_data.services.edit_service import EditService  # noqa: E402
 
 
 def _request(segment_index=0, tags=None, **attrs):
