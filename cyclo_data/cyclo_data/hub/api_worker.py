@@ -195,10 +195,11 @@ class HfApiWorker:
         try:
             if self.current_task:
                 mode = self.current_task.get('mode', 'Processing')
+                result['repo_type'] = self.current_task.get('repo_type', '')
                 result['repo_id'] = self.current_task.get('repo_id', '')
                 result['local_path'] = self.current_task.get('local_path', '')
 
-            # Check for download progress
+            # Check for transfer progress
             if mode == 'download' or mode == 'upload':
                 # Check for progress updates from worker process
                 self.current_progress = self.get_progress_from_progress_queue()
@@ -215,9 +216,9 @@ class HfApiWorker:
                     self.current_task = None
 
                     result['operation'] = mode
-                    if mode == 'download' and 'total_bytes' in result['progress']:
+                    if mode in ('download', 'upload') and 'total_bytes' in result['progress']:
                         result['progress'].update(
-                            percentage=100.0, downloaded_bytes=result['progress']['total_bytes'],
+                            percentage=100.0, transferred_bytes=result['progress']['total_bytes'],
                             bytes_per_second=0.0, eta_seconds=0)
                     result['status'] = 'Success'
                     result['message'] = log_message

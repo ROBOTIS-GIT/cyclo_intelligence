@@ -39,7 +39,7 @@ from typing import Optional
 from cyclo_data.hub.api_worker import HfApiWorker
 from cyclo_data.hub.endpoint_store import HFEndpointStore
 
-from interfaces.msg import DataOperationStatus, HFDownloadProgress, HFOperationStatus
+from interfaces.msg import DataOperationStatus, HFOperationStatus, HFTransferProgress
 from interfaces.srv import HfOperation
 
 
@@ -58,7 +58,7 @@ _REPO_TYPE_STR = {
 class HubService:
     SERVICE_NAME = '/data/hub'
     STATUS_TOPIC = '/huggingface/status'
-    DOWNLOAD_PROGRESS_TOPIC = '/huggingface/download_progress'
+    TRANSFER_PROGRESS_TOPIC = '/huggingface/transfer_progress'
     STATUS_PERIOD_SEC = 0.5
     IDLE_TICKS_BEFORE_SHUTDOWN = 5
 
@@ -68,8 +68,8 @@ class HubService:
 
         self._hf_status_pub = node.create_publisher(
             HFOperationStatus, self.STATUS_TOPIC, 10)
-        self._download_progress_pub = node.create_publisher(
-            HFDownloadProgress, self.DOWNLOAD_PROGRESS_TOPIC, 10)
+        self._transfer_progress_pub = node.create_publisher(
+            HFTransferProgress, self.TRANSFER_PROGRESS_TOPIC, 10)
 
         # Read-only fallback resolver. When a caller (e.g. the UI) invokes
         # /data/hub without inlining endpoint + token we consult the
@@ -311,20 +311,22 @@ class HubService:
         msg.local_path = status.get('local_path', '')
         msg.message = status.get('message', '')
         progress = status.get('progress', {})
-        msg.progress_current = progress.get('current', 0)
-        msg.progress_total = progress.get('total', 0)
+        msg.progress_current = min(65535, progress.get('current', 0))
+        msg.progress_total = min(65535, progress.get('total', 0))
         msg.progress_percentage = progress.get('percentage', 0.0)
         self._hf_status_pub.publish(msg)
 
-        if msg.status == 'Downloading' and progress.get('total_bytes'):
-            detail = HFDownloadProgress()
+        if msg.status in ('Downloading', 'Uploading') and progress.get('total_bytes'):
+            detail = HFTransferProgress()
+            detail.operation = msg.operation
             detail.repo_id = msg.repo_id
-            detail.downloaded_bytes = progress['downloaded_bytes']
+            detail.repo_type = status['repo_type']
+            detail.transferred_bytes = progress['transferred_bytes']
             detail.total_bytes = progress['total_bytes']
             detail.percentage = progress['percentage']
             detail.bytes_per_second = progress['bytes_per_second']
             detail.eta_seconds = progress['eta_seconds']
-            self._download_progress_pub.publish(detail)
+            self._transfer_progress_pub.publish(detail)
 
     def _publish_data_status(self, status: int, stage: str, message: str) -> None:
         msg = DataOperationStatus()

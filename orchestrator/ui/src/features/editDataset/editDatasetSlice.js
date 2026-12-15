@@ -57,7 +57,7 @@ const initialState = {
     total: 0,
     percentage: 0.0,
   },
-  modelDownloadProgress: null,
+  transferProgress: null,
   downloadStatus: {
     current: 0,
     total: 0,
@@ -125,8 +125,8 @@ const editDatasetSlice = createSlice({
       state.hfRepoIdDownload = action.payload;
     },
     setHFStatus: (state, action) => {
-      if (action.payload !== HFStatus.DOWNLOADING) {
-        state.modelDownloadProgress = null;
+      if (action.payload !== state.hfStatus) {
+        state.transferProgress = null;
       }
       state.hfStatus = action.payload;
     },
@@ -134,18 +134,23 @@ const editDatasetSlice = createSlice({
       state.hfDataType = action.payload;
     },
     setUploadStatus: (state, action) => {
+      if (action.payload.repoId !== state.uploadStatus.repoId) {
+        state.transferProgress = null;
+      }
       state.uploadStatus = action.payload;
     },
     setDownloadStatus: (state, action) => {
       if (action.payload.repoId !== state.downloadStatus.repoId) {
-        state.modelDownloadProgress = null;
+        state.transferProgress = null;
       }
       state.downloadStatus = action.payload;
     },
-    setModelDownloadProgress: (state, { payload }) => {
-      if (state.hfStatus === HFStatus.DOWNLOADING &&
-          state.downloadStatus.repoId === payload.repo_id && payload.total_bytes > 0) {
-        state.modelDownloadProgress = payload;
+    setTransferProgress: (state, { payload }) => {
+      const uploading = payload.operation === 'upload' && state.hfStatus === HFStatus.UPLOADING;
+      const downloading = payload.operation === 'download' && state.hfStatus === HFStatus.DOWNLOADING;
+      const active = uploading ? state.uploadStatus : state.downloadStatus;
+      if ((uploading || downloading) && active.repoId === payload.repo_id && payload.total_bytes > 0) {
+        state.transferProgress = payload;
       }
     },
     setConversionStatus: (state, action) => {
@@ -172,7 +177,7 @@ export const {
   setHFDataType,
   setUploadStatus,
   setDownloadStatus,
-  setModelDownloadProgress,
+  setTransferProgress,
   setConversionStatus,
 } = editDatasetSlice.actions;
 

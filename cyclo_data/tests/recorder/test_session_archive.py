@@ -567,7 +567,8 @@ def test_archive_writes_korean_subtask_instruction_as_utf8(tmp_path):
     assert "\\ud654" not in raw
 
 
-def test_hf_worker_discards_late_progress_on_retry(monkeypatch):
+@pytest.mark.parametrize('operation', ['download', 'upload'])
+def test_hf_worker_discards_late_progress_on_retry(monkeypatch, operation):
     from queue import Queue
 
     from cyclo_data.hub.api_worker import HfApiWorker, _TaskProgressQueue
@@ -577,13 +578,35 @@ def test_hf_worker_discards_late_progress_on_retry(monkeypatch):
     worker.input_queue = Queue()
     worker.output_queue = Queue()
     worker.progress_queue = Queue()
-    request = {'mode': 'download', 'repo_id': 'owner/model'}
+    request = {'mode': operation, 'repo_id': 'owner/model', 'repo_type': 'model'}
     assert worker.send_request(request)
     old = _TaskProgressQueue(worker.progress_queue, worker.input_queue.get_nowait()['request_id'])
-    old.put_nowait({'percentage': 75.0, 'downloaded_bytes': 75, 'total_bytes': 100})
+    old.put_nowait({'percentage': 75.0, 'transferred_bytes': 75, 'total_bytes': 100})
     assert worker.check_task_status()['progress']['percentage'] == 75
     worker.output_queue.put_nowait(('success', 'done'))
     assert worker.check_task_status()['progress']['percentage'] == 100
     assert worker.send_request(request)
     old.put_nowait({'percentage': 90.0})
     assert worker.check_task_status()['progress']['percentage'] == 0
+
+
+@pytest.mark.parametrize('repo_type', ['model', 'dataset'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_upload_api_and_progress(monkeypatch, tmp_path, repo_type, legacy):
+    from queue import Queue
+    from unittest.mock import Mock
+
+    method = 'upload_large_folder' if legacy else 'upload_folder'
+    api = Mock(spec=['whoami', 'create_repo', 'create_tag', method])
+    api.whoami.return_value = {'name': 'owner'}
+    monkeypatch.setattr('cyclo_data.recorder.session_manager.HfApi', lambda **kwargs: api)
+    updates = Queue()
+    monkeypatch.setattr(DataManager, '_progress_queue', updates)
+    (tmp_path / 'README.md').write_text('hello')
+    (tmp_path / 'weights').write_bytes(b'x' * 995)
+    assert DataManager.upload_huggingface_repo('owner/test', repo_type, tmp_path)
+    assert updates.get_nowait()['total_bytes'] == 1000
+    extra = {'print_report': True, 'print_report_every': 1} if legacy else {}
+    getattr(api, method).assert_called_once_with(
+        repo_id='owner/test', repo_type=repo_type, folder_path=tmp_path, **extra)
+    assert api.create_tag.called == (repo_type == 'dataset')

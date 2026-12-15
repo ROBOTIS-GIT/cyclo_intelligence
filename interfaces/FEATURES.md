@@ -190,14 +190,16 @@ HuggingFace operation status.
 
 ---
 
-### HFDownloadProgress
-**File**: `msg/HFDownloadProgress.msg`
+### HFTransferProgress
+**File**: `msg/HFTransferProgress.msg`
 
-Optional model progress on `/huggingface/download_progress` during a download.
-`downloaded_bytes` and `total_bytes` count model file bytes, including cached
-files. `bytes_per_second` measures recent reconstruction speed. An
-`eta_seconds` value of -1 means no estimate is available.
-`/huggingface/status` remains authoritative for completion and cancellation.
+`/huggingface/transfer_progress` reports model and dataset uploads and downloads.
+`operation`, `repo_type` and `repo_id` identify the transfer. Download bytes
+include cached files. Upload totals use the local folder size. The Hub's
+reported upload bytes can be lower due to compression or deduplication.
+`percentage`, `bytes_per_second` and `eta_seconds` are estimates. An ETA of
+-1 means no estimate is available. `/huggingface/status` remains authoritative
+for completion and cancellation.
 
 ---
 

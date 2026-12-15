@@ -2,8 +2,10 @@ import { configureStore } from '@reduxjs/toolkit';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Provider } from 'react-redux';
 import editDatasetReducer, {
-  setDownloadStatus, setHFStatus, setModelDownloadProgress,
+  setDownloadStatus, setHFStatus, setTransferProgress, setUploadStatus,
 } from '../editDatasetSlice';
+import DatasetDownloadModal from '../../../components/DatasetDownloadModal';
+import PolicyDownloadModal from '../../../components/PolicyDownloadModal';
 import HuggingfaceSection from './DatasetHuggingfaceSection';
 
 const mockControlHfServer = jest.fn();
@@ -140,33 +142,76 @@ test.each(['upload', 'download'])('LingBot-VLA %s uses its own model root', asyn
   ));
 });
 
-test('model progress follows the active repository and resets after cancellation', async () => {
-  const store = await showSection('download');
+test.each([
+  ['download', 'model'], ['download', 'dataset'],
+  ['upload', 'model'], ['upload', 'dataset'],
+])('%s %s progress follows the active operation and repository', async (operation, repoType) => {
+  const store = await showSection(operation);
+  if (repoType === 'dataset') fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
+  const uploading = operation === 'upload';
+  const status = uploading ? 'Uploading' : 'Downloading';
+  const setStatus = uploading ? setUploadStatus : setDownloadStatus;
   const details = {
-    repo_id: 'owner/checkpoint', downloaded_bytes: 7.73e9, total_bytes: 16e9,
+    operation, repo_type: repoType, repo_id: 'owner/checkpoint',
+    transferred_bytes: 7.73e9, total_bytes: 16e9,
     percentage: 48.31, bytes_per_second: 45.2e6, eta_seconds: 183,
   };
   act(() => {
-    store.dispatch(setHFStatus('Downloading'));
-    store.dispatch(setDownloadStatus({ repoId: 'owner/checkpoint' }));
-    store.dispatch(setModelDownloadProgress({ ...details, repo_id: 'other/model' }));
+    store.dispatch(setHFStatus(status));
+    store.dispatch(setStatus({ repoId: details.repo_id }));
+    store.dispatch(setTransferProgress({ ...details, repo_id: 'other/model' }));
+    store.dispatch(setTransferProgress({ ...details, operation: uploading ? 'download' : 'upload' }));
   });
   expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
-  expect(screen.getByText(/Downloading/)).toBeInTheDocument();
-  act(() => store.dispatch(setModelDownloadProgress(details)));
-  const bar = screen.getByRole('progressbar', { name: 'Model download progress' });
+  act(() => store.dispatch(setTransferProgress(details)));
+  const bar = screen.getByRole('progressbar', {
+    name: uploading ? 'Upload progress' : 'Download progress',
+  });
   expect(bar).toHaveAttribute('aria-valuenow', '48.31');
   expect(bar.firstElementChild).toHaveStyle({ width: '48.31%' });
   expect(screen.getByText('48.3%')).toBeInTheDocument();
-  expect(screen.getByText('7.73 / 16.00 GB')).toBeInTheDocument();
+  expect(screen.getByText(/7.73 \/ 16.00 GB/)).toBeInTheDocument();
   expect(screen.getByText('45.2 MB/s')).toBeInTheDocument();
   expect(screen.getByText('ETA 03:03')).toBeInTheDocument();
-  act(() => store.dispatch(setModelDownloadProgress({ ...details, eta_seconds: -1 })));
+  act(() => store.dispatch(setTransferProgress({ ...details, eta_seconds: -1 })));
   expect(screen.getByText('ETA Calculating…')).toBeInTheDocument();
   act(() => {
     store.dispatch(setHFStatus('Idle'));
-    store.dispatch(setModelDownloadProgress(details));
-    store.dispatch(setHFStatus('Downloading'));
+    store.dispatch(setTransferProgress(details));
+    store.dispatch(setHFStatus(status));
   });
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+});
+
+test('keeps file progress for uploads without a byte estimate', async () => {
+  const store = await showSection('upload');
+  act(() => {
+    store.dispatch(setHFStatus('Uploading'));
+    store.dispatch(setUploadStatus({ repoId: 'owner/checkpoint', current: 3, total: 4, percentage: '75.00' }));
+  });
+  expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '75');
+  expect(screen.getByText('3/4')).toBeInTheDocument();
+});
+
+test.each([
+  [DatasetDownloadModal, 'dataset'], [PolicyDownloadModal, 'model'],
+])('download modal shows progress only for the selected repository type (%p, %s)', (Modal, type) => {
+  const store = configureStore({ reducer: { editDataset: editDatasetReducer } });
+  render(<Provider store={store}><Modal isOpen onClose={jest.fn()} /></Provider>);
+  const details = {
+    operation: 'download', repo_id: 'owner/checkpoint', repo_type: type,
+    transferred_bytes: 2e6, total_bytes: 4e6, percentage: 50,
+    eta_seconds: 1, bytes_per_second: 2e6,
+  };
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: details.repo_id } });
+  act(() => {
+    store.dispatch(setHFStatus('Downloading'));
+    store.dispatch(setDownloadStatus({ repoId: details.repo_id }));
+    store.dispatch(setTransferProgress({ ...details, repo_type: type === 'model' ? 'dataset' : 'model' }));
+  });
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+  act(() => store.dispatch(setTransferProgress(details)));
+  expect(screen.getByText('2.00 / 4.00 MB')).toBeInTheDocument();
+  act(() => store.dispatch(setHFStatus('Idle')));
   expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
 });

@@ -28,6 +28,7 @@ import {
 } from 'react-icons/md';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 import TokenInputPopup from './TokenInputPopup';
+import TransferProgress from './TransferProgress';
 import HFStatus from '../constants/HFStatus';
 
 const HUGGINGFACE_ENDPOINT = 'https://huggingface.co';
@@ -125,7 +126,8 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
 
   // Local states
   const [repoId, setRepoId] = useState('');
-  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadPending, setDownloadPending] = useState(false);
+  const isDownloading = downloadPending || hfStatus === HFStatus.DOWNLOADING;
   const [finalStatus, setFinalStatus] = useState(null);
   const [showTokenSection, setShowTokenSection] = useState(false);
   const [showTokenPopup, setShowTokenPopup] = useState(false);
@@ -196,7 +198,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
       return;
     }
 
-    setIsDownloading(true);
+    setDownloadPending(true);
     try {
       const trimmedRepoId = repoId.trim();
       // Use 'dataset' as repo_type for dataset download
@@ -214,7 +216,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
       console.error('Error downloading dataset:', error);
       toast.error(`Failed to download dataset: ${error.message}`);
     } finally {
-      setIsDownloading(false);
+      setDownloadPending(false);
     }
   };
 
@@ -242,10 +244,8 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
   // Track HF status updates
   useEffect(() => {
     if (hfStatus === HFStatus.DOWNLOADING) {
-      setIsDownloading(true);
       setFinalStatus(null);
     } else if (hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED) {
-      setIsDownloading(false);
       setFinalStatus(hfStatus);
     }
   }, [hfStatus]);
@@ -255,7 +255,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
     if (!isOpen) {
       setRepoId('');
       setRepoValidation({ isValid: false, message: '' });
-      setIsDownloading(false);
+      setDownloadPending(false);
       setFinalStatus(null);
       setShowTokenSection(false);
     }
@@ -385,6 +385,9 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                       </div>
                     )}
                   </div>
+                  {isDownloading && (
+                    <TransferProgress operation="download" repoType="dataset" repoId={repoId.trim()} />
+                  )}
                 </div>
 
                 {/* Token Registration Section (Collapsible) */}
