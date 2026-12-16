@@ -2,6 +2,10 @@
 Changelog for package cyclo-ui
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* None
+
 1.6.1 (2026-12-16)
 ------------------
 * Added a shared progress display for Hugging Face transfers in Data Tools and the model and dataset download dialogs.

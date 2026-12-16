@@ -160,6 +160,13 @@ Follow upstream's separate evaluation setup and review the benchmark code and
 asset licenses. An inference worker image is not a simulator evaluation image.
 Source selection does not change model-weight or third-party license terms.
 
+### Upgrading from 1.6.1 to 1.6.2
+
+Stop active work and recreate the Cyclo core container with the updated
+Compose file. Use the matching core image or run `./docker/container.sh start --build`.
+Restarting the old container alone does not add the [incident log](#incident-log)
+mount. Existing model Worker images and ROS message definitions are unchanged.
+
 ### Upgrading from 1.6.0 to 1.6.1
 
 Finish any active transfers or recordings and stop inference before updating.
