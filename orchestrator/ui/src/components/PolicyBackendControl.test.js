@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import PolicyBackendControl from './PolicyBackendControl';
 import { testRuntime } from '../testUtils/policyCatalog';
 
@@ -46,10 +46,12 @@ describe('PolicyBackendControl', () => {
     let finish;
     fetch.mockReturnValue(new Promise(resolve => { finish = resolve; }));
     render(<PolicyBackendControl serviceType="lerobot" runtime={testRuntime('lerobot')} />);
+    const panel = within(screen.getByRole('region', { name: 'LeRobot Docker' }));
     await act(async () => { jest.advanceTimersByTime(15000); });
     expect(fetch).toHaveBeenCalledTimes(1);
     await act(async () => finish(mockResponse({container_state: 'not_created', image_pulled: false})));
-    expect(screen.getByRole('button', {name: 'LeRobot Docker build image'})).toBeEnabled();
+    expect(panel.getByText('Not created')).toBeInTheDocument();
+    expect(panel.getByRole('button', {name: 'LeRobot Docker build image'})).toBeEnabled();
     await act(async () => { jest.advanceTimersByTime(5000); });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
@@ -104,10 +106,14 @@ describe('PolicyBackendControl', () => {
       build: { state: 'building', message: 'Building image', log_tail: ['compiling kernels'] },
     }));
     render(<PolicyBackendControl serviceType="lerobot" runtime={testRuntime('lerobot')} />);
-    expect(await screen.findByText('Building image')).toBeInTheDocument();
+    const panel = within(screen.getByRole('region', { name: 'LeRobot Docker' }));
+    expect(await panel.findByText('Building image')).toBeInTheDocument();
+    expect(panel.getByText('Stopped')).toBeInTheDocument();
+    expect(panel.getByRole('button', { name: 'LeRobot Docker rebuild image' }).textContent).toBe('');
+    for (const action of ['on', 'restart', 'off', 'rebuild image']) {
+      expect(panel.getByRole('button', { name: `LeRobot Docker ${action}` })).toBeDisabled();
+    }
     expect(screen.getByText('compiling kernels')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'LeRobot Docker on' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'LeRobot Docker rebuild image' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'LeRobot Docker on' }));
     expect(fetch.mock.calls.every(([, options]) => !options?.method)).toBe(true);
   });
