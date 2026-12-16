@@ -222,6 +222,8 @@ services:
       - CYCLO_VIDEO_SERVER_PORT=${CYCLO_VIDEO_SERVER_PORT:-7082}
       - CYCLO_WEB_VIDEO_SERVER_PORT=${CYCLO_WEB_VIDEO_SERVER_PORT:-7085}
       - CYCLO_SUPERVISOR_API_PORT=${CYCLO_SUPERVISOR_API_PORT:-7100}
+      - CYCLO_OPERATIONS_LOG_DIR=/var/log/cyclo-operations
+      - CYCLO_OPERATIONS_LOG_RETENTION_DAYS
       - CYCLO_POLICY_ROOT=/opt/cyclo/policy
       - CYCLO_SUPERVISOR_API_COMPOSE_FILE=/opt/cyclo/docker/docker-compose.yml
       # UI builds use the same GPU settings as host-side Worker builds.
@@ -261,6 +263,7 @@ services:
       - ../shared/shared/robot_configs/open_manipulator_description:/usr/share/nginx/html/urdf/open_manipulator_description:ro
       # Capability checks use the same robot config bundle as the Workers.
       - ../shared/shared/robot_configs:/orchestrator_config:ro
+      - ./logs:/var/log/cyclo-operations
       # Keep s6 ROS/Zenoh env sourcing current for pre-built main images.
       - ./s6-services/common/ros2_service_run.sh:/usr/local/lib/s6-services/ros2_service_run.sh:ro
       - /dev:/dev

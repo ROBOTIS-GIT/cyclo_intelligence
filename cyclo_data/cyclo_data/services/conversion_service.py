@@ -109,12 +109,10 @@ class ConversionService:
     # ------------------------------------------------------------------
 
     def _init_worker(self):
-        # Build outside the lock — Mp4ConversionWorker forks a child
-        # process which can take a few hundred ms.
+        # Spawn the worker outside the lock; process startup can block.
         try:
-            worker = Mp4ConversionWorker()
+            worker = Mp4ConversionWorker(logger=self._node.get_logger())
             if not worker.start():
-                self._node.get_logger().error('Failed to start MP4 Conversion Worker')
                 return
         except Exception as exc:  # noqa: BLE001
             self._node.get_logger().error(
@@ -130,7 +128,6 @@ class ConversionService:
             self._worker = worker
             self._status_timer = timer
             self._idle_count = 0
-        self._node.get_logger().info('MP4 Conversion Worker started')
 
     def shutdown(self):
         """Explicit cleanup hook invoked by cyclo_data_node on shutdown."""
@@ -159,6 +156,13 @@ class ConversionService:
     # ------------------------------------------------------------------
 
     def _start_callback(self, request, response):
+        result = self._start_conversion(request, response)
+        if not result.success:
+            self._node.get_logger().warning(
+                f'Conversion not started: {result.message} | dataset={request.dataset_path}')
+        return result
+
+    def _start_conversion(self, request, response):
         if not request.dataset_path:
             response.success = False
             response.job_id = ''
@@ -220,7 +224,7 @@ class ConversionService:
 
         output_name = request.conversion_output_name
         try:
-            lerobot_output_dirs(request.dataset_path, output_name, convert_v21, convert_v30)
+            outputs = lerobot_output_dirs(request.dataset_path, output_name, convert_v21, convert_v30)
         except (OSError, ValueError) as exc:
             response.success = False
             response.job_id = ''
@@ -247,7 +251,9 @@ class ConversionService:
             else None
         )
 
+        job_id = uuid.uuid4().hex
         request_data = {
+            'job_id': job_id,
             'dataset_path': request.dataset_path,
             'conversion_output_name': output_name,
             'robot_type': robot_type,
@@ -273,15 +279,13 @@ class ConversionService:
             response.message = 'Failed to send request to MP4 Conversion Worker'
             return response
 
-        job_id = uuid.uuid4().hex
         with self._job_lock:
             self._current_job_id = job_id
             self._current_dataset_path = request.dataset_path
 
         self._node.get_logger().info(
-            f'MP4 conversion started: job_id={job_id} dataset={request.dataset_path}'
-            + (f' source_folders={request.source_folders}'
-               if request.source_folders else '')
+            f'MP4 conversion queued | sources={len(request.source_folders)} dataset={request.dataset_path} '
+            f'outputs={list(map(str, outputs.values()))} job_id={job_id}'
         )
         self._publish_data_status(
             job_id=job_id,

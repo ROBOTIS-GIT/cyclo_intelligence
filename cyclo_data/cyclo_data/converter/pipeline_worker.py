@@ -183,12 +183,15 @@ class Mp4ConversionWorker:
     following the HfApiWorker pattern.
     """
 
-    def __init__(self):
-        self.input_queue = multiprocessing.Queue()
-        self.output_queue = multiprocessing.Queue()
-        self.progress_queue = multiprocessing.Queue()
+    def __init__(self, *, logger=None):
+        # Do not inherit ROS executor threads or logging locks from the parent.
+        self._context = multiprocessing.get_context('spawn')
+        self.input_queue = self._context.Queue()
+        self.output_queue = self._context.Queue()
+        self.progress_queue = self._context.Queue()
         self.process = None
-        self.logger = logging.getLogger('Mp4ConversionWorker')
+        self.logger = logger if logger is not None else logging.getLogger('Mp4ConversionWorker')
+        self._death_reported = False
 
         # Task state management
         self.is_processing = False
@@ -204,12 +207,6 @@ class Mp4ConversionWorker:
             'dataset_path': ''
         }
 
-        # Basic config for the main process logger
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(name)s - %(levelname)s - %(message)s'
-        )
-
     def start(self) -> bool:
         """Start the worker process."""
         if self.process and self.process.is_alive():
@@ -219,7 +216,7 @@ class Mp4ConversionWorker:
         try:
             self.logger.info('Starting MP4 conversion worker process...')
 
-            self.process = multiprocessing.Process(
+            self.process = self._context.Process(
                 target=self._worker_process_loop,
                 args=(
                     self.input_queue,
@@ -229,6 +226,7 @@ class Mp4ConversionWorker:
             )
 
             self.process.start()
+            self._death_reported = False
             self.logger.info(
                 f'MP4 conversion worker process started with PID: {self.process.pid}'
             )
@@ -321,8 +319,14 @@ class Mp4ConversionWorker:
             }
         }
 
+        task = self.current_task or {}
         if not self.is_alive():
-            self.logger.error('MP4 conversion worker process died')
+            if not self._death_reported:
+                self._death_reported = True
+                exitcode = getattr(self.process, 'exitcode', None)
+                self.logger.error(
+                    f'MP4 conversion worker process died: exitcode={exitcode} '
+                    f'dataset={task.get("dataset_path", "")} job_id={task.get("job_id", "")}')
             result['status'] = 'Failed'
             result['message'] = 'MP4 conversion worker process died'
             return result
@@ -332,8 +336,7 @@ class Mp4ConversionWorker:
             return result
 
         try:
-            if self.current_task:
-                result['dataset_path'] = self.current_task.get('dataset_path', '')
+            result['dataset_path'] = task.get('dataset_path', '')
 
             # Check for progress updates from worker process
             self.current_progress = self._get_progress_from_queue()
@@ -348,9 +351,10 @@ class Mp4ConversionWorker:
             task_result = self.get_result(block=False, timeout=0.1)
             if task_result:
                 status, message = task_result
+                context = f'dataset={result["dataset_path"]} job_id={task.get("job_id", "")}'
                 if status == 'success':
                     log_message = f'MP4 conversion completed successfully:\n{message}'
-                    self.logger.info(log_message)
+                    self.logger.info(f'MP4 conversion completed successfully | {context}')
                     self.is_processing = False
                     self.current_task = None
 
@@ -359,7 +363,7 @@ class Mp4ConversionWorker:
                     return result
                 elif status == 'error':
                     log_message = f'MP4 conversion failed:\n{message}'
-                    self.logger.error(log_message)
+                    self.logger.error(f'MP4 conversion failed: {message} | {context}')
                     self.is_processing = False
                     self.current_task = None
 
@@ -712,7 +716,6 @@ class Mp4ConversionWorker:
                                 f'Failed to relax permissions on outputs: {chmod_err}'
                             )
 
-                        logger.info(f'All stages completed for: {dataset_path}')
                         output_queue.put(('success', 'All stages completed successfully'))
 
                     except queue.Empty:
@@ -825,10 +828,11 @@ class Mp4ConversionWorker:
             if not dataset_path.exists():
                 return False, f'Dataset path does not exist: {dataset_path}'
 
-            episode_dirs = Mp4ConversionWorker._collect_raw_bag_paths(dataset_path)
+            episode_dirs, missing_input = Mp4ConversionWorker._discover_raw_bags(dataset_path)
 
             if not episode_dirs:
-                return False, f'No episode directories found in {dataset_path}'
+                message = f'No episode directories found in {dataset_path}'
+                return False, f'{message}; {missing_input}' if missing_input else message
 
             total_episodes = len(episode_dirs)
             logger.info(f'Found {total_episodes} episodes to convert')
@@ -1035,11 +1039,18 @@ class Mp4ConversionWorker:
             return (10**9, 0, 10**9, str(path))
 
     @staticmethod
-    def _collect_raw_bag_paths(dataset_path: Path) -> List[Path]:
+    def _discover_raw_bags(dataset_path: Path) -> tuple[List[Path], str]:
         dataset_path = Path(dataset_path)
         candidates: List[Path] = []
+        first_artifact = None
         for child in dataset_path.rglob('*'):
             if not child.is_dir():
+                # Remember one incomplete episode for the error, without a second tree walk.
+                if (not candidates and first_artifact is None and child.parent != dataset_path
+                        and (child.name == 'metadata.yaml' or child.suffix in ('.mcap', '.db3'))
+                        and not Mp4ConversionWorker._skip_episode_scan_path(child.relative_to(dataset_path))
+                        and child.is_file()):
+                    first_artifact = child
                 continue
             try:
                 rel = child.relative_to(dataset_path)
@@ -1049,7 +1060,11 @@ class Mp4ConversionWorker:
                 continue
             if Mp4ConversionWorker._is_rosbag_dir(child):
                 candidates.append(child)
-        return sorted(candidates, key=Mp4ConversionWorker._episode_sort_key)
+        if not candidates and first_artifact is not None:
+            if first_artifact.name == 'metadata.yaml':
+                return [], f'no .mcap or .db3 file beside {first_artifact}'
+            return [], f'missing {first_artifact.parent / "metadata.yaml"} beside {first_artifact.name}'
+        return sorted(candidates, key=Mp4ConversionWorker._episode_sort_key), ''
 
     @staticmethod
     def _episode_display_id(episode_dir: Path) -> str:

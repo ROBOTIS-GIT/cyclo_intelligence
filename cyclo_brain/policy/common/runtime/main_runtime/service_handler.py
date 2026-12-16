@@ -34,6 +34,16 @@ CMD_STATUS = 7
 logger = logging.getLogger("main_runtime.service_handler")
 
 
+def configure_lifecycle_logging():
+    """Expose handoff events to launch without enabling verbose SDK traffic."""
+    if not logger.hasHandlers():
+        stream = logging.StreamHandler()
+        stream.setFormatter(logging.Formatter("[%(name)s] %(levelname)s: %(message)s"))
+        logger.addHandler(stream)
+    if logger.level == logging.NOTSET:
+        logger.setLevel(logging.INFO)
+
+
 class ServiceHandler:
     def __init__(
         self,
@@ -83,6 +93,10 @@ class ServiceHandler:
                 return self._make_response(False, "Policy Runtime is shutting down")
             cmd = int(request.command)
             if cmd in {CMD_LOAD, CMD_PAUSE, CMD_STOP, CMD_UNLOAD}:
+                if self._handoff_pending:
+                    action = {CMD_LOAD: "LOAD", CMD_PAUSE: "PAUSE", CMD_STOP: "STOP", CMD_UNLOAD: "UNLOAD"}
+                    logger.info("Automatic inference resume cancelled | command=%s policy=%s",
+                                action[cmd], self._session.policy_id)
                 self._cancel_handoff()
             try:
                 if self._pose_manager is not None:
@@ -534,12 +548,15 @@ class ServiceHandler:
         self._handoff_fault_revision = status.fault_revision if status is not None else None
         self._cancel_handoff()
         self._handoff_eligible = True
+        if options.get("expected_handoff") is not None:
+            logger.info("Automatic inference resume accepted | policy=%s", self._session.policy_id)
         return syncing
 
     def poll_handoff(self):
         """Lifecycle coordination only; RobotClient independently gates every send."""
         if not self._lock.acquire(blocking=False):
             return
+        previous_reason = self._handoff_reason
         try:
             if self._shutdown_requested.is_set():
                 self._cancel_handoff()
@@ -592,7 +609,15 @@ class ServiceHandler:
                 self._cancel_handoff()
                 self._handoff_reason = f"Automatic resume failed: {exc}; START required."
         finally:
+            reason = self._handoff_reason
+            pending = self._handoff_pending
+            changed = reason and reason != previous_reason
+            policy_id = getattr(self._session, 'policy_id', '') if changed else None
             self._lock.release()
+            if changed:
+                log = logger.info if pending else logger.warning
+                log("Inference paused: %s | automatic_resume=%s policy=%s",
+                    reason, "pending" if pending else "cancelled", policy_id)
 
     def _runtime_state(self) -> str:
         if self._session.error:

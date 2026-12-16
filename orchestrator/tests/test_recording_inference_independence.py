@@ -97,6 +97,7 @@ def recording_stack(tmp_path, monkeypatch):
         return CallResult(response.success, response.message, response)
 
     node._cyclo_data = CycloDataClient.__new__(CycloDataClient)
+    node._cyclo_data._node = node
     node._cyclo_data._recording = Mock()
     node._cyclo_data._inference_recording = Mock()
     node._cyclo_data._call = recording_rpc
@@ -518,6 +519,55 @@ def _save(stack, channel):
     assert not stack.service._data_manager.is_recording()
     assert stack.node._recording_task_info is None
     return json.loads((episode / 'episode_info.json').read_text())
+
+
+def test_archive_log_uses_finish_request_not_start_request(recording_stack):
+    stack = recording_stack
+    _start(stack, 'ui', _prepare(stack))
+    _save(stack, 'ui')
+    finish, = (r for r in stack.requests if r.command == RecordingCommand.Request.FINISH_EPISODE)
+    logger = stack.service._node.get_logger()
+    archived = [args[0] for args, _ in logger.info.call_args_list if 'Archived episode=' in args[0]]
+    assert len(archived) == 1
+    assert archived[0].endswith(f' | request_id={finish.request_id}')
+
+
+@pytest.mark.parametrize('followup', ['save', 'discard'])
+def test_manual_metadata_commit_failure_is_recoverable(recording_stack, followup):
+    stack = recording_stack
+    _start(stack, 'ui', _prepare(stack))
+    _infer_start(stack)
+    manager = stack.service._data_manager
+    dest = Path(manager.get_save_rosbag_path()) / 'episode_info.json'
+    stats = {'head': {'frames_written': 17}}
+    video = Mock()
+    video.stop_episode.side_effect = [stats, AssertionError('writer stopped twice')]
+    stack.service._video_recorder = video
+    # Fail the real atomic rename, after the temporary file has been written.
+    dest.mkdir()
+    result = stack.node.user_interaction_callback(
+        SendCommand.Request(command=SendCommand.Request.STOP_SEGMENT), SendCommand.Response())
+    assert not result.success and str(dest) in result.message
+    stop, = (r for r in stack.requests if r.command == RecordingCommand.Request.STOP_SEGMENT)
+    message, = stack.service._node.get_logger().error.call_args.args
+    assert message.endswith(f' | request_id={stop.request_id}') and str(dest) in message
+    assert not stack.bag.active and manager.is_recording() and stack.node.on_recording
+    assert (dest.parent / 'data.mcap').read_bytes() == b'fake bag payload'
+    dest.rmdir()
+    replay = stack.service._callback(stop, RecordingCommand.Response())
+    assert not replay.success and not dest.exists()
+    if followup == 'save':
+        _ui(stack, SendCommand.Request.STOP_SEGMENT)
+        assert json.loads(dest.read_text())['video_stats'] == stats
+        assert manager._record_episode_count == 1
+    else:
+        _ui(stack, SendCommand.Request.CANCEL_SEGMENT)
+        assert not dest.parent.exists() and manager._record_episode_count == 0
+    stack.bag.stop_rosbag.assert_called_once()
+    stack.bag.stop_and_delete_rosbag.assert_not_called()
+    video.stop_episode.assert_called_once()
+    assert not manager.is_recording() and stack.inference_bag.active
+    _infer_stop(stack)
 
 
 @pytest.mark.parametrize('already_saved', [False, True])

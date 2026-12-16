@@ -33,6 +33,46 @@ def _ack():
     return SimpleNamespace(success=True, response=SimpleNamespace(success=True, message='ok'))
 
 
+def test_in_flight_rejection_logs_its_name_without_the_payload(node):
+    logger = Mock()
+    node.get_logger = lambda: logger
+    with node._conversion_command_lock:
+        response = node.user_interaction_callback(
+            SendCommand.Request(command=SendCommand.Request.CONVERT_MP4,
+                                task_info=_task('sensitive-task')), SendCommand.Response())
+    assert not response.success
+    logger.warning.assert_called_once_with(f'SendCommand.CONVERT_MP4 rejected: {response.message}')
+    assert 'sensitive-task' not in logger.warning.call_args.args[0]
+
+
+def test_dispatch_exception_logs_one_sanitized_error_and_preserves_response(node):
+    logger = Mock()
+    node.get_logger = lambda: logger
+    with patch('orchestrator.orchestrator_node.Path.exists', side_effect=OSError('token=secret')):
+        response = node.user_interaction_callback(
+            SendCommand.Request(command=SendCommand.Request.CONVERT_MP4,
+                                task_info=_task()), SendCommand.Response())
+    assert not response.success
+    assert response.message == 'Error in user interaction: token=secret'
+    logger.error.assert_called_once_with(
+        'SendCommand.CONVERT_MP4 failed: Error in user interaction: token=[redacted]')
+    logger.warning.assert_not_called()
+
+
+def test_hf_endpoint_credentials_are_not_logged(node):
+    logger = Mock()
+    node.get_logger = lambda: logger
+    endpoint = 'https://user:private-url@invalid.example/hub?key=private-query'
+    req = SimpleNamespace(endpoint=endpoint, token='private-token', label='')
+    with patch('orchestrator.orchestrator_node.DataManager') as manager:
+        manager.whoami_huggingface.side_effect = [None, RuntimeError('private-token')]
+        for _ in range(2):
+            assert not node.set_hf_user_callback(req, SimpleNamespace()).success
+        manager.whoami_huggingface.assert_called_with(endpoint, req.token)
+    assert 'invalid.example' in str(logger.mock_calls)
+    assert 'private' not in str(logger.mock_calls)
+
+
 def _terminal(status=DataOperationStatus.COMPLETED):
     return DataOperationStatus(operation_type=DataOperationStatus.OP_RECORDING,
                                stage='FINISH_EPISODE', status=status)

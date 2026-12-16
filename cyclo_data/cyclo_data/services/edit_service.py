@@ -42,7 +42,7 @@ class EditService:
         self._status_pub = status_publisher
         self._recording = recording_service
         self._inference_recording = inference_recording_service
-        self._editor = DataEditor()
+        self._editor = DataEditor(logger=node.get_logger())
         self._server = node.create_service(
             EditDataset,
             self.SERVICE_NAME,

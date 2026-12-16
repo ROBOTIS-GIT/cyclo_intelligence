@@ -3,33 +3,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import sys
 import threading
 import pytest
 
 import yaml
 
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
-sys.path.insert(0, str(_REPO_ROOT / "orchestrator"))
-import cyclo_data  # noqa: E402
-import cyclo_data.converter  # noqa: E402
-import cyclo_data.hub  # noqa: E402
-
-
-def _stub_module(name: str, **attrs) -> None:
-    if name in sys.modules:
-        return
-    parts = name.split(".")
-    for idx in range(1, len(parts)):
-        parent = ".".join(parts[:idx])
-        sys.modules.setdefault(parent, ModuleType(parent))
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    sys.modules[name] = module
+from _recorder_imports import isolated_imports
 
 
 class _Dummy:
@@ -37,16 +18,12 @@ class _Dummy:
         pass
 
 
-_stub_module("huggingface_hub", HfApi=_Dummy)
-_stub_module("interfaces.msg", RecordingStatus=_Dummy)
-_stub_module(
-    "cyclo_data.hub.progress_tracker",
-    HuggingFaceLogCapture=_Dummy,
-    HuggingFaceProgressTqdm=_Dummy,
-)
-_stub_module("psutil", cpu_percent=lambda interval=None: 0.0)
-
-from cyclo_data.recorder.session_manager import DataManager  # noqa: E402
+with isolated_imports() as (stub, load):
+    stub("huggingface_hub", HfApi=_Dummy)
+    stub("interfaces.msg", RecordingStatus=_Dummy)
+    stub("cyclo_data.hub.progress_tracker", HuggingFaceLogCapture=_Dummy)
+    session_manager = load("cyclo_data.recorder.session_manager")
+    DataManager = session_manager.DataManager
 
 
 class _VanishingPath:
@@ -75,9 +52,9 @@ def _make_manager(root: Path, *, subtask_total: int = 2) -> DataManager:
 
 
 def test_inference_save_repo_name_uses_model_metadata(monkeypatch, tmp_path):
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
     monkeypatch.setattr(
-        "cyclo_data.recorder.session_manager.time.strftime",
+        session_manager.time, "strftime",
         lambda fmt, tm: "260622_1214",
     )
     task_info = SimpleNamespace(task_num="", task_name="", task_type="inference",
@@ -92,9 +69,9 @@ def test_inference_save_repo_name_uses_model_metadata(monkeypatch, tmp_path):
 
 
 def test_inference_save_repo_name_avoids_existing_timestamp(monkeypatch, tmp_path):
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
     monkeypatch.setattr(
-        "cyclo_data.recorder.session_manager.time.strftime",
+        session_manager.time, "strftime",
         lambda fmt, tm: "260622_1214",
     )
     (tmp_path / "260622_1214_Peanut_Model").mkdir()
@@ -137,8 +114,8 @@ def test_linked_recording_folder_uses_record_task_without_mutating_metadata(tmp_
 def test_only_record_sessions_search_for_resumable_subtasks(monkeypatch, tmp_path, task_type):
     from unittest.mock import Mock
 
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.CPUChecker', _Dummy)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'CPUChecker', _Dummy)
     monkeypatch.setattr(DataManager, '_find_next_episode_number', lambda self, entries: 9)
     resume = Mock(return_value=(3, 0))
     monkeypatch.setattr(DataManager, '_find_next_subtask_position', resume)
@@ -162,8 +139,8 @@ def test_converter_is_optional_and_initialized_once_per_session(tmp_path, monkey
 
     module = 'cyclo_data.converter.orchestrator'
     monkeypatch.setitem(sys.modules, module, None)
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.CPUChecker', _Dummy)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'CPUChecker', _Dummy)
     info = SimpleNamespace(task_type='record', task_num='1', task_name='test',
                            task_instruction=['pick'], subtask_instruction=[])
     manager = DataManager(tmp_path, 'test_robot', info)

@@ -419,7 +419,7 @@ class TranscodeWorker:
 
         if not camera_jobs:
             self._log_info(
-                f"transcode: {episode_dir.name} has no cameras; marking not_required"
+                f"transcode: {episode_dir} has no cameras; marking not_required"
             )
             _patch_status(
                 info_path,
@@ -447,12 +447,12 @@ class TranscodeWorker:
                 done.append(job.camera_id)
             except _SkipCamera as exc:
                 self._log_warn(
-                    f"transcode {episode_dir.name}/{job.camera_id}: skipped: {exc}"
+                    f"transcode {episode_dir}/{job.camera_id}: skipped: {exc}"
                 )
                 skipped[job.camera_id] = str(exc)
             except Exception as exc:
                 self._log_error(
-                    f"transcode {episode_dir.name}/{job.camera_id}: {exc!r}"
+                    f"transcode {episode_dir}/{job.camera_id}: {exc!r}"
                 )
                 failed[job.camera_id] = repr(exc)
 

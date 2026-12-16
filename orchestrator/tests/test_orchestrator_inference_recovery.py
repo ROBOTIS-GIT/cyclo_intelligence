@@ -101,17 +101,47 @@ def session(monkeypatch):
     return node, client, pending
 
 
-def _resume(node, command=SendCommand.Request.START_INFERENCE):
+def _resume(node, command=SendCommand.Request.START_INFERENCE, **task_options):
     task_info = SimpleNamespace(
         task_instruction=[], policy_path='/models/policy', service_type='groot',
         inference_mode='simulation', tags=[], acceleration_mode='',
         acceleration_engine_path='', action_request_mode='',
         action_steps=0 if command == SendCommand.Request.START_INFERENCE else -1,
+        **task_options,
     )
     return node.user_interaction_callback(
         SimpleNamespace(command=command, task_info=task_info),
         SimpleNamespace(success=False, message=''),
     )
+
+
+@pytest.mark.parametrize('cleanup_fails', [False, True])
+def test_fresh_load_failure_logs_selected_model_and_keeps_runtime_reason(
+    session, monkeypatch, cleanup_fails,
+):
+    node, _, pending = session
+    node.container_service_client = None
+    reason = 'Worker LOAD rejected: missing weights'
+    load = Mock(return_value=SimpleNamespace(success=False, message=reason))
+    monkeypatch.setattr(_Client, 'inference_command', load)
+    node._teardown_inference_client = Mock(
+        side_effect=RuntimeError('cleanup unavailable') if cleanup_fails else None,
+    )
+
+    assert _resume(node, policy_id='lerobot:act').success  # async request accepted
+    pending.pop()()
+
+    logs = [call.args[0] for call in node.get_logger().error.call_args_list]
+    assert len(logs) == (2 if cleanup_fails else 1)
+    log = logs[0]
+    assert log.startswith(f'Async LOAD/START error: Async LOAD failed: {reason} | ')
+    if cleanup_fails:
+        assert "error recovery failed: RuntimeError('cleanup unavailable') | worker='/lerobot'" in logs[1]
+    for detail in ("worker='/lerobot'", "policy_id='lerobot:act'",
+                   "model_path='/models/policy'", reason):
+        assert detail in log
+    assert load.call_args.args == (_Client.CMD_LOAD,)
+    assert node._inference_status_snapshot['error'] == f'Async LOAD failed: {reason}'
 
 
 @pytest.mark.parametrize('message', [

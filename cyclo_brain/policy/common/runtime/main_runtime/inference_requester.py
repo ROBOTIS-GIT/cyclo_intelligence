@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from typing import Any
 
 from engine_process.protocol import (
@@ -26,6 +27,7 @@ from inference_context.execution import ExecutionContext
 
 
 DEFAULT_LOAD_POLICY_TIMEOUT_S = 7200.0
+_LOAD_STAGES = {CMD_DESCRIBE: "Worker DESCRIBE", CMD_LOAD_POLICY: "Worker LOAD"}
 
 
 class InferenceRequester:
@@ -167,19 +169,26 @@ class InferenceRequester:
         try:
             with self._call_lock:
                 response = self._client.call(request, timeout_s=timeout_s)
-        except TimeoutError:
+        except TimeoutError as exc:
+            if request.command in _LOAD_STAGES:
+                # The SDK returns no usable reply for timeouts and for reply errors.
+                message = (f"{_LOAD_STAGES[request.command]} seq={request.seq_id}: "
+                           f"no usable reply (timeout setting {timeout_s:.1f}s)")
+            else:
+                message = f"engine request seq={request.seq_id} timed out after {timeout_s:.1f}s"
             if raise_timeout:
-                raise
+                raise TimeoutError(message) from exc
             return EngineCommandResponse(
                 success=False,
                 seq_id=request.seq_id,
-                message=f"engine request seq={request.seq_id} timed out after {timeout_s:.1f}s",
+                message=message,
             )
         except Exception as e:
             return EngineCommandResponse(
                 success=False,
                 seq_id=request.seq_id,
-                message=str(e),
+                message=(f"{_LOAD_STAGES[request.command]} transport error: {e}"
+                         if request.command in _LOAD_STAGES else str(e)),
             )
 
         if not isinstance(response, EngineCommandResponse):
@@ -193,4 +202,8 @@ class InferenceRequester:
                     f"got seq={response.seq_id}"
                 ),
             )
+        if not response.success and request.command in _LOAD_STAGES:
+            return replace(response, message=(
+                f"{_LOAD_STAGES[request.command]} rejected: {response.message or 'no reason provided'}"
+            ))
         return response

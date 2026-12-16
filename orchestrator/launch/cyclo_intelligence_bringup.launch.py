@@ -22,10 +22,12 @@ from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
+from orchestrator.operations_log import enable_operations_log
 from orchestrator.policy_runtime_launch import managed_runtime_actions
 
 
 def generate_launch_description():
+    enable_operations_log()
     pkg_dir = get_package_share_directory('orchestrator')
 
     orchestrator_bringup = IncludeLaunchDescription(

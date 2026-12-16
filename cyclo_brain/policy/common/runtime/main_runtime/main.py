@@ -53,7 +53,7 @@ from zenoh_ros2_sdk import ROS2Publisher, ROS2ServiceServer, ROS2Subscriber, get
 from .control_loop import ControlLoop  # noqa: E402
 from .runtime_control import RuntimeControlServer  # noqa: E402
 from .process_lock import runtime_process_lock  # noqa: E402
-from .service_handler import ServiceHandler  # noqa: E402
+from .service_handler import ServiceHandler, configure_lifecycle_logging  # noqa: E402
 from .session_state import SessionState  # noqa: E402
 from .saved_pose import SavedPoseManager  # noqa: E402
 from .worker_registry import (  # noqa: E402
@@ -437,6 +437,7 @@ MainRuntime = PolicyRuntime
 
 
 def main() -> None:  # pragma: no cover - container entrypoint.
+    configure_lifecycle_logging()
     with runtime_process_lock():
         runtime = PolicyRuntime(
             router_ip=os.environ.get("ZENOH_ROUTER_IP", "127.0.0.1"),

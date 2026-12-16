@@ -95,7 +95,9 @@ def test_entrypoint_shutdown(monkeypatch, path, node_class, cleanup,
             raise shutdown_error
         context['closed'] = True
 
+    logged_errors = []
     node = SimpleNamespace(
+        get_logger=lambda: SimpleNamespace(error=logged_errors.append),
         _stop_inference_status_monitor=lambda: calls.append('monitor'),
         _hub=SimpleNamespace(shutdown=lambda: calls.append('hub')),
         _conversion=SimpleNamespace(shutdown=lambda: calls.append('conversion')),
@@ -139,6 +141,8 @@ def test_entrypoint_shutdown(monkeypatch, path, node_class, cleanup,
         namespace['main'](args)
 
     if node_class == 'CycloDataNode':
+        expected = ["Executor callback or spin failed: RuntimeError('executor exited')"]
+        assert logged_errors == (expected if spin_error is RuntimeError else [])
         ros.init.assert_called_once_with(args=args, signal_handler_options=signal_options.NO)
         assert handlers == original_handlers
     else:

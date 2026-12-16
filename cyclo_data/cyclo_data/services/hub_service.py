@@ -34,6 +34,7 @@ HfApiWorker lifecycle (unchanged from orchestrator):
 
 import threading
 import time
+import uuid
 from typing import Optional
 
 from cyclo_data.hub.api_worker import HfApiWorker
@@ -104,12 +105,10 @@ class HubService:
     # ------------------------------------------------------------------
 
     def _init_worker(self):
-        # Build the worker outside the lock — HfApiWorker() forks a child
-        # process and start() blocks on the pipe handshake.
+        # Spawn the worker outside the lock; process startup can block.
         try:
-            worker = HfApiWorker()
+            worker = HfApiWorker(logger=self._node.get_logger())
             if not worker.start():
-                self._node.get_logger().error('Failed to start HF API Worker')
                 return
         except Exception as exc:  # noqa: BLE001
             self._node.get_logger().error(f'Error initializing HF API Worker: {exc}')
@@ -124,7 +123,6 @@ class HubService:
             self._api_worker = worker
             self._status_timer = timer
             self._idle_count = 0
-        self._node.get_logger().info('HF API Worker started')
 
     def shutdown(self):
         """Explicit cleanup hook invoked by cyclo_data_node on shutdown."""
@@ -142,11 +140,13 @@ class HubService:
             response.success = False
             response.job_id = ''
             response.message = f'Unknown HF operation: {request.operation}'
+            self._node.get_logger().warning(response.message)
             return response
         if repo_type_str is None:
             response.success = False
             response.job_id = ''
             response.message = f'Unknown repo_type: {request.repo_type}'
+            self._node.get_logger().warning(f'HF {op_str} rejected: {response.message}')
             return response
 
         with self._state_lock:
@@ -154,6 +154,7 @@ class HubService:
                 response.success = False
                 response.job_id = ''
                 response.message = 'HF API Worker is currently canceling'
+                self._node.get_logger().warning(f'HF {op_str} rejected: {response.message}')
                 return response
 
         if request.operation == HfOperation.Request.CANCEL:
@@ -186,6 +187,7 @@ class HubService:
             response.success = False
             response.job_id = ''
             response.message = 'repo_id and local_dir are required for UPLOAD/DOWNLOAD.'
+            self._node.get_logger().warning(f'HF {op_str} rejected: {response.message}')
             return response
 
         endpoint = request.endpoint
@@ -195,6 +197,8 @@ class HubService:
             # request; resolve via the endpoint store instead.
             entry = self._endpoint_store.resolve(endpoint or '')
             if entry is None:
+                self._node.get_logger().warning(
+                    f'HF {op_str} rejected: repo={request.repo_id} no registered endpoint')
                 response.success = False
                 response.job_id = ''
                 response.message = (
@@ -220,6 +224,7 @@ class HubService:
             response.success = False
             response.job_id = ''
             response.message = 'HF API Worker could not be started.'
+            self._node.get_logger().error(f'HF {op_str} rejected: {response.message}')
             return response
 
         if worker.is_busy():
@@ -229,7 +234,9 @@ class HubService:
             response.message = 'HF API Worker is currently busy with another task'
             return response
 
+        job_id = uuid.uuid4().hex
         request_data = {
+            'job_id': job_id,
             'mode': op_str,
             'repo_id': request.repo_id,
             'local_dir': request.local_dir,
@@ -240,7 +247,7 @@ class HubService:
         }
         if worker.send_request(request_data):
             self._node.get_logger().info(
-                f'HF API request sent: {op_str} {request.repo_id} via {endpoint}')
+                f'HF {op_str} queued | repo={request.repo_id} path={request.local_dir} job_id={job_id}')
             response.success = True
             response.job_id = ''  # HfApiWorker has no native async job_id
             response.message = (
@@ -253,10 +260,11 @@ class HubService:
                 response.message,
             )
         else:
-            self._node.get_logger().error('Failed to send request to HF API Worker')
             response.success = False
             response.job_id = ''
             response.message = 'Failed to send request to HF API Worker'
+            self._node.get_logger().error(
+                f'HF {op_str} rejected: {response.message} | repo={request.repo_id} job_id={job_id}')
         return response
 
     # ------------------------------------------------------------------
@@ -343,15 +351,24 @@ class HubService:
             self._node.get_logger().info('No HF API components to cleanup')
             return
 
+        task = (worker.current_task if worker is not None else None) or {}
+        job = (f'operation={task.get("mode", "")} repo={task.get("repo_id", "")} '
+               f'job_id={task.get("job_id", "")}') if task else 'no active transfer'
+        self._node.get_logger().info(f'HF cancel requested | {job}')
+
         def cleanup():
             try:
                 if timer is not None:
                     timer.cancel()
                 if worker is not None:
+                    process = worker.process
                     worker.stop()
-                self._node.get_logger().info('HF API Worker cleaned up successfully')
+                    if process is not None and process.is_alive():
+                        self._node.get_logger().warning(f'HF cancellation unconfirmed | {job}')
+                        return
+                self._node.get_logger().info(f'HF cancellation finished locally | {job}')
             except Exception as exc:  # noqa: BLE001
-                self._node.get_logger().error(f'Error in cleanup thread: {exc}')
+                self._node.get_logger().error(f'HF cancellation failed: {type(exc).__name__} | {job}')
 
         try:
             self._node.get_logger().info('Starting non-blocking HF API Worker cleanup...')
