@@ -100,6 +100,29 @@ orchestrator/
 | orchestrator → cyclo_data | `RecordingCommand` / `StartConversion` / `HfOperation` / `EditDataset` | `CycloDataClient` wraps each |
 | cyclo_data → orchestrator | `/data/status` topic | Relayed into `/task/status` for the UI |
 
+## Live camera previews
+
+The Record and Inference grids request `type=cyclo_preview` for the ZED stereo
+head and left/right wrist topics in the FFW configurations. The
+[`web_preview`](web_preview) plugin runs inside `web_video_server` and subscribes
+to the existing `/compressed` topics while a tile is visible. It sends JPEG
+quality 60 at up to 15 Hz. A 1280×720 head image decodes directly to 640×360
+YUV. Wrist images stay at 640×480. Recording and inference keep subscribing
+to the original camera topics. Each open HTTP stream has its own encoder.
+
+The core image builds the nested `cyclo_web_preview` package with
+`libturbojpeg` and `web_video_server` 3.1 or later. Rebuild the core image
+and UI together when installing the plugin. For a local ROS workspace,
+include `orchestrator/web_preview` explicitly in both `rosdep install --from-paths`
+and `colcon build --paths`, source the workspace, then restart the video
+server. Verify that the server loads `cyclo_web_preview/stream/cyclo_preview`
+and that the browser requests `type=cyclo_preview`.
+
+Without the plugin, the grid tries stock MJPEG at the same size and quality.
+If the server cannot start MJPEG on a compressed-only graph, the grid falls
+back to the original stream. Unsupported camera dimensions also pass through
+unchanged.
+
 ## BT node lifecycle
 
 `BehaviorTreeNode` (`bt/bt_node.py`) runs as the `bt_node` executable.

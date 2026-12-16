@@ -248,3 +248,56 @@ test.each([4, 6])('grid width changes rebalance %i real camera cells without rec
   view.unmount();
   expect(observer.disconnect).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  ['/zed/zed_node/left/image_rect_color', 360],
+  ['/zed/zed_node/right/image_rect_color', 360],
+  ['/camera_left/camera_left/color/image_rect_raw', 480],
+  ['/camera_right/camera_right/color/image_rect_raw', 480],
+])('requests a reduced JPEG preview for %s and supports older servers', (base, height) => {
+  const { update } = mountCell({ topic: `${base}/compressed` });
+  const first = screen.getByRole('img');
+  expect(first.src).toContain(`type=cyclo_preview&height=${height}&topic=${base}&`);
+  update({ rotationDegrees: 270, idx: 3, label: 'camera' });
+  expect(screen.getByRole('img')).toBe(first);
+  fireEvent.error(first);
+  const stock = screen.getByRole('img');
+  expect(stock.src).toContain(`type=mjpeg&width=640&height=${height}&quality=60&default_transport=compressed`);
+  expect(stock.src).toContain(`&topic=${base}&`);
+  fireEvent.error(stock);
+  expect(screen.getByRole('img').src).toContain(`type=ros_compressed&default_transport=compressed&topic=${base}&`);
+});
+
+test('a transient error after a preview frame retries the same low-CPU stream', () => {
+  mountCell({ topic: '/zed/zed_node/right/image_rect_color/compressed' });
+  const first = screen.getByRole('img');
+  loadImage(first, 640, 360);
+  fireEvent.error(first);
+  act(() => jest.advanceTimersByTime(1000));
+  expect(screen.getByRole('img')).not.toBe(first);
+  expect(screen.getByRole('img').src).toContain('type=cyclo_preview&height=360');
+});
+
+test('unrelated cameras keep their existing transport and dimensions', () => {
+  mountCell({ topic: '/camera1/image_raw/compressed' });
+  expect(screen.getByRole('img').src).toContain('type=ros_compressed&default_transport=compressed&topic=/camera1/image_raw&');
+});
+
+test('an empty stock MJPEG response falls back even without a browser error', () => {
+  mountCell({ topic: '/zed/zed_node/left/image_rect_color/compressed' });
+  fireEvent.error(screen.getByRole('img'));
+  expect(screen.getByRole('img').src).toContain('type=mjpeg');
+  act(() => jest.advanceTimersByTime(2000));
+  expect(screen.getByRole('img').src).toContain('type=ros_compressed');
+});
+
+test('a working stock MJPEG stream keeps its quality and is released when hidden', () => {
+  const { update } = mountCell({ topic: '/zed/zed_node/left/image_rect_color/compressed' });
+  fireEvent.error(screen.getByRole('img'));
+  const stock = screen.getByRole('img');
+  loadImage(stock, 640, 360);
+  act(() => jest.advanceTimersByTime(10000));
+  expect(screen.getByRole('img')).toBe(stock);
+  update({ isActive: false });
+  expect(stock.onerror).toBeNull();
+});

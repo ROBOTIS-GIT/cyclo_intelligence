@@ -21,6 +21,25 @@ import { useSelector } from 'react-redux';
 import { CYCLO_WEB_VIDEO_SERVER_PORT } from '../config/runtimeConfig';
 import './ImageGrid.css';
 
+// Match the camera topics in the FFW configurations independently of tile
+// order, rotation, and asynchronously loaded display labels.
+const streamFormats = (topic) => {
+  // Preserve the previous URL, including Q50 for the server's raw fallback.
+  const original = 'quality=50&type=ros_compressed&default_transport=compressed';
+  const head = /^\/zed\/zed_node\/(left|right)\/image_rect_color\/compressed$/.test(topic);
+  const wrist = /^\/camera_(left|right)\/camera_\1\/color\/image_rect_raw\/compressed$/.test(topic);
+  if (!head && !wrist) return [original];
+
+  const height = head ? 360 : 480;
+  return [
+    // The plugin decodes directly to 640px YUV and caps the preview at 15 Hz, Q60.
+    `type=cyclo_preview&height=${height}`,
+    // Older servers lack the plugin. Their MJPEG path needs a visible base topic.
+    `type=mjpeg&width=640&height=${height}&quality=60&default_transport=compressed&qos_profile=sensor_data`,
+    original,
+  ];
+};
+
 const normalizeRotationDegrees = (value) => {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return 0;
@@ -98,9 +117,14 @@ export default function ImageGridCell({
     const container = containerRef.current;
     let cancelled = false;
     let retryTimer;
+    let firstFrameTimer;
     let retries = 0;
+    const formats = streamFormats(topic);
+    let format = 0;
+    let receivedFrame = false;
 
     const removeImage = () => {
+      clearTimeout(firstFrameTimer);
       const img = imageRef.current;
       if (!img) return;
       img.onerror = null;
@@ -126,6 +150,8 @@ export default function ImageGridCell({
       img.style.objectFit = 'contain';
       img.onload = () => {
         if (cancelled || imageRef.current !== img) return;
+        clearTimeout(firstFrameTimer);
+        receivedFrame = true;
         retries = 0;
         clearTimeout(retryTimer);
         retryTimer = undefined;
@@ -134,10 +160,16 @@ export default function ImageGridCell({
       };
       img.onerror = () => {
         if (cancelled || imageRef.current !== img || retryTimer !== undefined || retries >= 5) return;
+        if (!receivedFrame && format + 1 < formats.length) {
+          format += 1;
+          createImage();
+          return;
+        }
         const delay = Math.min(1000 * (2 ** retries), 8000);
         retries += 1;
         retryTimer = setTimeout(() => {
           retryTimer = undefined;
+          if (!receivedFrame) format = 0;
           createImage();
         }, delay);
       };
@@ -146,7 +178,14 @@ export default function ImageGridCell({
       fitImageRef.current();
       // web_video_server requires literal slashes and the base image topic.
       const streamTopic = topic.endsWith('/compressed') ? topic.slice(0, -11) : topic;
-      img.src = `http://${rosHost}:${CYCLO_WEB_VIDEO_SERVER_PORT}/stream?quality=50&type=ros_compressed&default_transport=compressed&topic=${streamTopic}&t=${Date.now()}`;
+      // On a compressed-only graph the stock server can close an empty
+      // multipart response without Chrome firing an image error.
+      if (!receivedFrame && formats[format].startsWith('type=mjpeg&')) {
+        firstFrameTimer = setTimeout(() => {
+          if (!img.naturalWidth) img.onerror?.();
+        }, 2000);
+      }
+      img.src = `http://${rosHost}:${CYCLO_WEB_VIDEO_SERVER_PORT}/stream?${formats[format]}&topic=${streamTopic}&t=${Date.now()}`;
     };
     createImage();
     return stopStream;

@@ -89,7 +89,7 @@ RUN apt-get update && \
       ros-${ROS_DISTRO}-map-msgs && \
     rosdep update && \
     rosdep install -i \
-      --from-paths src src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder \
+      --from-paths src src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder src/cyclo_intelligence/orchestrator/web_preview \
       --rosdistro $ROS_DISTRO -y && \
     rm -rf /var/lib/apt/lists/*
 
@@ -143,6 +143,7 @@ RUN bash -c "source /opt/ros/${ROS_DISTRO}/setup.bash && \
       --symlink-install \
       --paths \
         src/cyclo_intelligence/orchestrator \
+        src/cyclo_intelligence/orchestrator/web_preview \
         src/cyclo_intelligence/cyclo_data \
         src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder \
         src/robotis_interfaces \
@@ -165,7 +166,7 @@ RUN { \
     echo ""; \
     echo "source /opt/ros/${ROS_DISTRO}/setup.bash"; \
     echo "source ${COLCON_WS}/install/setup.bash"; \
-    echo "alias cb='cd ${COLCON_WS} && colcon build --symlink-install --paths src/cyclo_intelligence/orchestrator src/cyclo_intelligence/cyclo_data src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder src/robotis_interfaces src/cyclo_intelligence/interfaces src/cyclo_intelligence/shared --cmake-args -DCMAKE_BUILD_TYPE=Release'"; \
+    echo "alias cb='cd ${COLCON_WS} && colcon build --symlink-install --paths src/cyclo_intelligence/orchestrator src/cyclo_intelligence/orchestrator/web_preview src/cyclo_intelligence/cyclo_data src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder src/robotis_interfaces src/cyclo_intelligence/interfaces src/cyclo_intelligence/shared --cmake-args -DCMAKE_BUILD_TYPE=Release'"; \
     echo "alias orchestrator='ros2 launch orchestrator orchestrator_bringup.launch.py'"; \
     echo "alias cyclo_data='ros2 run cyclo_data cyclo_data_node'"; \
     echo "alias cyclo_intelligence='ros2 launch orchestrator cyclo_intelligence_bringup.launch.py'"; \
