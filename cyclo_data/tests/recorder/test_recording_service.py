@@ -16,26 +16,6 @@ sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
 sys.path.insert(0, str(_REPO_ROOT / "orchestrator"))
 sys.path.insert(0, str(_REPO_ROOT / "shared"))
 
-import cyclo_data  # noqa: E402
-import cyclo_data.recorder  # noqa: E402
-import cyclo_data.services  # noqa: E402
-
-
-def _stub_module(name: str, **attrs) -> None:
-    if name in sys.modules:
-        module = sys.modules[name]
-        for key, value in attrs.items():
-            setattr(module, key, value)
-        return
-    parts = name.split(".")
-    for idx in range(1, len(parts)):
-        parent = ".".join(parts[:idx])
-        sys.modules.setdefault(parent, ModuleType(parent))
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    sys.modules[name] = module
-
 
 class _RecordingStatus:
     READY = 0
@@ -87,23 +67,17 @@ class _EditDataset:
         DELETE_REVIEWED = 2
 
 
-_stub_module(
-    "interfaces.msg",
-    DataOperationStatus=_DataOperationStatus,
-    RecordingStatus=_RecordingStatus,
-)
-_stub_module("interfaces.srv", RecordingCommand=_RecordingCommand, EditDataset=_EditDataset)
-_stub_module("huggingface_hub", HfApi=_Dummy)
-_stub_module(
-    "cyclo_data.hub.progress_tracker",
-    HuggingFaceLogCapture=_Dummy,
-    HuggingFaceProgressTqdm=_Dummy,
-)
-_stub_module("psutil", cpu_percent=lambda interval=None: 0.0)
-
 # Service tests do not create ROS subscriptions or writers. Restore the real
 # modules after import so the recorder tests can exercise their implementations.
 with pytest.MonkeyPatch.context() as _imports:
+    _imports.setitem(sys.modules, "interfaces.msg", SimpleNamespace(
+        DataOperationStatus=_DataOperationStatus, RecordingStatus=_RecordingStatus))
+    _imports.setitem(sys.modules, "interfaces.srv", SimpleNamespace(
+        RecordingCommand=_RecordingCommand, EditDataset=_EditDataset))
+    _imports.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=_Dummy))
+    _imports.setitem(sys.modules, "cyclo_data.hub.progress_tracker", SimpleNamespace(
+        HuggingFaceLogCapture=_Dummy, HuggingFaceProgressTqdm=_Dummy))
+    _imports.setitem(sys.modules, "psutil", SimpleNamespace(cpu_percent=lambda interval=None: 0.0))
     for _name, _class in (
         ("camera_info_snapshot", "CameraInfoSnapshot"),
         ("camera_source", "CameraSource"),

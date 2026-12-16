@@ -16,45 +16,34 @@ import pyarrow  # noqa: F401
 import pyarrow.parquet  # noqa: F401
 
 
-for mod_name in [
-    "rclpy",
-    "rclpy.callback_groups",
-    "rclpy.node",
-    "rclpy.qos",
-    "sensor_msgs",
-    "sensor_msgs.msg",
-]:
-    if mod_name not in sys.modules:
-        sys.modules[mod_name] = types.ModuleType(mod_name)
-
-
-sys.modules["rclpy.callback_groups"].CallbackGroup = object
-sys.modules["rclpy.callback_groups"].ReentrantCallbackGroup = object
-sys.modules["rclpy.node"].Node = object
-sys.modules["rclpy.qos"].DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
-sys.modules["rclpy.qos"].HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
-sys.modules["rclpy.qos"].ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1)
-
-
 class _QoSProfile:
     def __init__(self, **kwargs):
         self.kwargs = kwargs
 
 
-sys.modules["rclpy.qos"].QoSProfile = _QoSProfile
-sys.modules["sensor_msgs.msg"].CompressedImage = object
-
-from cyclo_data.recorder.video_recorder import (  # noqa: E402
-    _DEFAULT_QUEUE_MAX,
-    _CameraStream,
-    _JPEG_SENTINEL,
-    _JPEG_SOI,
-    _resolve_diagnostics_enabled,
-    _resolve_diagnostics_mode,
-    _resolve_queue_max,
-    VideoRecorder,
-)
-import cyclo_data.recorder.video_recorder as video_recorder_module  # noqa: E402
+with pytest.MonkeyPatch.context() as _imports:
+    _imports.setitem(sys.modules, "rclpy.callback_groups", types.SimpleNamespace(
+        CallbackGroup=object, ReentrantCallbackGroup=object))
+    _imports.setitem(sys.modules, "rclpy.node", types.SimpleNamespace(Node=object))
+    _imports.setitem(sys.modules, "rclpy.qos", types.SimpleNamespace(
+        DurabilityPolicy=types.SimpleNamespace(VOLATILE=1),
+        HistoryPolicy=types.SimpleNamespace(KEEP_LAST=1),
+        ReliabilityPolicy=types.SimpleNamespace(BEST_EFFORT=1),
+        QoSProfile=_QoSProfile,
+    ))
+    _imports.setitem(sys.modules, "sensor_msgs.msg", types.SimpleNamespace(CompressedImage=object))
+    from cyclo_data.recorder.camera_source import CameraFrame, CameraSource  # noqa: E402
+    from cyclo_data.recorder.video_recorder import (  # noqa: E402
+        _DEFAULT_QUEUE_MAX,
+        _CameraStream,
+        _JPEG_SENTINEL,
+        _JPEG_SOI,
+        _resolve_diagnostics_enabled,
+        _resolve_diagnostics_mode,
+        _resolve_queue_max,
+        VideoRecorder,
+    )
+    import cyclo_data.recorder.video_recorder as video_recorder_module  # noqa: E402
 
 
 class _Logger:
@@ -178,7 +167,6 @@ def test_queue_max_default_env_override_and_invalid(monkeypatch):
 
 
 def _shared_camera_recorders():
-    from cyclo_data.recorder.camera_source import CameraSource
     from unittest.mock import Mock
     node = Mock()
     node.get_clock.return_value.now.return_value.nanoseconds = 1000
@@ -231,7 +219,6 @@ def test_shared_camera_copies_once_and_releases_only_last_subscription():
 
 
 def test_shared_frame_before_new_episode_is_not_admitted():
-    from cyclo_data.recorder.camera_source import CameraFrame
     _, _, recorders, streams = _shared_camera_recorders()
     message = types.SimpleNamespace(header=types.SimpleNamespace(
         stamp=types.SimpleNamespace(sec=0, nanosec=100)), data=b'\xff\xd8jpeg')
@@ -262,7 +249,6 @@ def test_shared_camera_surfaces_consumer_error_after_delivering_to_peer():
 
 
 def test_concurrent_camera_callbacks_preserve_common_delivery_order():
-    from cyclo_data.recorder.camera_source import CameraSource
     from unittest.mock import Mock
     from concurrent.futures import ThreadPoolExecutor
     node = Mock()

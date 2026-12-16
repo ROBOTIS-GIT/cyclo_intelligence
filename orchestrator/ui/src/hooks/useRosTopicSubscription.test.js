@@ -5,6 +5,7 @@ import { configureStore } from '@reduxjs/toolkit';
 import ROSLIB from 'roslib';
 import rosConnectionManager from '../utils/rosConnectionManager';
 import taskReducer from '../features/tasks/taskSlice';
+import editDatasetReducer, { acceptHFTransfer } from '../features/editDataset/editDatasetSlice';
 import { InferencePhase, RecordPhase } from '../constants/taskPhases';
 import { useRosTopicSubscription } from './useRosTopicSubscription';
 import appStore from '../store/store';
@@ -24,6 +25,88 @@ jest.mock('../store/store', () => ({
 jest.mock('react-hot-toast', () => ({
   __esModule: true, default: { error: jest.fn(), success: jest.fn() },
 }));
+
+describe('Hub transfer subscriptions', () => {
+  const active = {
+    operation: 'download', status: 'Downloading', repo_id: 'org/model', local_path: '/models',
+  };
+
+  async function subscribe() {
+    jest.clearAllMocks();
+    rosConnectionManager.getConnection.mockResolvedValue({});
+    const store = configureStore({
+      reducer: { tasks: taskReducer, editDataset: editDatasetReducer, ros: () => ({ rosbridgeUrl: '' }) },
+    });
+    appStore.getState.mockImplementation(store.getState);
+    const handlers = {};
+    ROSLIB.Topic.mockImplementation(({ name }) => ({
+      subscribe: (handler) => { handlers[name] = handler; }, unsubscribe: jest.fn(),
+    }));
+    const wrapper = ({ children }) => <Provider store={store}>{children}</Provider>;
+    const { result } = renderHook(() => useRosTopicSubscription(), { wrapper });
+    await act(async () => { await result.current.subscribeHFStatus(); });
+    return {
+      store, result, handlers,
+      status: handlers['/huggingface/status'],
+      progress: handlers['/huggingface/transfer_progress'],
+      snapshot: () => store.getState().editDataset.hfTransfer,
+    };
+  }
+
+  test.each(['Success', 'Failed'])('a legacy %s arriving first produces one notice', async (status) => {
+    const hub = await subscribe();
+    const terminal = { ...active, status, message: 'finished' };
+    act(() => {
+      hub.status(terminal);
+      hub.progress({ job_id: 'one', state: terminal, repo_type: 'model' });
+      hub.status(terminal);
+      hub.progress({ job_id: 'one', state: terminal, repo_type: 'model' });
+      hub.status({ status: 'Idle' });
+    });
+    expect(hub.snapshot()).toMatchObject({ job_id: 'one', status });
+    expect(status === 'Success' ? toast.success : toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  test('retry ignores stale, legacy and unscoped progress, including late failures', async () => {
+    const hub = await subscribe();
+    act(() => {
+      hub.progress({ job_id: 'a', state: active, repo_type: 'model', total_bytes: 100 });
+      hub.progress({ job_id: 'a', state: { status: 'Idle', operation: 'stop' } });
+      hub.store.dispatch(acceptHFTransfer({ ...active, job_id: 'b' }));
+      hub.status({ ...active, status: 'Success' });
+      hub.progress({ job_id: 'a', state: { ...active, status: 'Failed' } });
+      hub.progress({ state: active, transferred_bytes: 30 });
+    });
+    expect(hub.snapshot()).toMatchObject({ status: 'Downloading', job_id: 'b' });
+    expect(hub.snapshot().transferred_bytes).toBeUndefined();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    act(() => hub.progress({ job_id: 'b', state: active, transferred_bytes: 42 }));
+    expect(hub.snapshot().transferred_bytes).toBe(42);
+    act(() => {
+      hub.progress({ job_id: 'b', state: { ...active, status: 'Success' } });
+      hub.progress({ job_id: 'a', state: active, transferred_bytes: 90 });
+      hub.store.dispatch(acceptHFTransfer({ ...active, job_id: 'a' }));
+    });
+    expect(hub.snapshot()).toMatchObject({ job_id: 'b', status: 'Success' });
+    expect(toast.success).toHaveBeenCalledTimes(1);
+  });
+
+  test('cleanup drops late callbacks and reconnect can restore a different transfer', async () => {
+    const hub = await subscribe();
+    act(() => {
+      hub.status({ operation: 'upload', status: 'Uploading', progress_total: 7 });
+    });
+    expect(hub.snapshot().progress_total).toBe(7);
+    act(() => hub.progress({ job_id: 'a', state: active }));
+    act(() => hub.result.current.cleanup());
+    act(() => hub.progress({ job_id: 'a', state: active }));
+    expect(hub.snapshot()).toEqual({ status: 'Idle' });
+    await act(async () => { await hub.result.current.subscribeHFStatus(); });
+    act(() => hub.handlers['/huggingface/transfer_progress']({ job_id: 'b', state: active }));
+    expect(hub.snapshot().job_id).toBe('b');
+  });
+});
 
 describe('central inference status subscription', () => {
   let callback;

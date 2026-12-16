@@ -21,8 +21,20 @@ import multiprocessing
 import os
 import queue
 import time
+from uuid import uuid4
 
 from cyclo_data.recorder.session_manager import DataManager
+
+
+class _TaskProgressQueue:
+    """Tag updates so late messages cannot leak into a subsequent transfer."""
+
+    def __init__(self, progress_queue, request_id):
+        self._queue = progress_queue
+        self._request_id = request_id
+
+    def put_nowait(self, progress):
+        self._queue.put_nowait((self._request_id, progress))
 
 
 class HfApiWorker:
@@ -55,16 +67,8 @@ class HfApiWorker:
         self.current_task = None
         self.start_time = None
 
-        # Progress tracking
-        self.current_progress = {
-            'current': 0,
-            'total': 0,
-            'percentage': 0.0,
-            'is_downloading': False,
-            'repo_id': '',
-            'repo_type': ''
-        }
-        self.last_logged_current_progress = -1  # Track last logged current value
+        self.job_id = ''
+        self.current_progress = {}
 
         # Basic config for the main process logger
         logging.basicConfig(
@@ -138,7 +142,8 @@ class HfApiWorker:
             self.logger.error('Cannot send request, HF API worker process is not running.')
             return False
         try:
-            self.input_queue.put_nowait(request_data)
+            request_id = uuid4().hex
+            self.input_queue.put_nowait(dict(request_data, request_id=request_id))
         except queue.Full:
             # By design only one request is in flight; reaching the cap
             # means a stuck consumer or a bug — refuse loudly rather
@@ -148,6 +153,8 @@ class HfApiWorker:
                 self._INPUT_QUEUE_MAX,
             )
             return False
+        self.job_id = request_id
+        self.current_progress = {}
         self.is_processing = True
         self.current_task = request_data
         self.start_time = time.time()
@@ -161,11 +168,15 @@ class HfApiWorker:
 
     def check_task_status(self) -> dict:
         """Check the current task status and return appropriate message."""
+        task = self.current_task or {}
+        mode = task.get('mode')
         result = {
-            'operation': '',
+            'job_id': self.job_id if task else '',
+            'operation': mode or '',
             'status': 'Idle',
-            'repo_id': '',
-            'local_path': '',
+            'repo_type': task.get('repo_type', ''),
+            'repo_id': task.get('repo_id', ''),
+            'local_path': task.get('local_dir', ''),
             'message': '',
             'progress': {
                 'current': 0,
@@ -173,8 +184,6 @@ class HfApiWorker:
                 'percentage': 0.0,
             }
         }
-
-        mode = None
 
         if not self.is_alive():
             self.logger.error('HF API worker process died')
@@ -187,26 +196,11 @@ class HfApiWorker:
             return result
 
         try:
-            if self.current_task:
-                mode = self.current_task.get('mode', 'Processing')
-                result['repo_id'] = self.current_task.get('repo_id', '')
-                result['local_path'] = self.current_task.get('local_path', '')
-
-            # Check for download progress
+            # Check for transfer progress
             if mode == 'download' or mode == 'upload':
                 # Check for progress updates from worker process
                 self.current_progress = self.get_progress_from_progress_queue()
-                current = self.current_progress.get('current', 0)
-                total = self.current_progress.get('total', 0)
-                percentage = self.current_progress.get('percentage', 0.0)
-                result['progress']['current'] = current
-                result['progress']['total'] = total
-                result['progress']['percentage'] = percentage
-
-                # Only log when current value changes
-                if current != self.last_logged_current_progress:
-                    # self.logger.info(f'{mode.capitalize()} {current}/{total} ({percentage}%)')
-                    self.last_logged_current_progress = current
+                result['progress'].update(self.current_progress)
 
             # Check for task result
             task_result = self.get_result(block=False, timeout=0.1)
@@ -218,7 +212,10 @@ class HfApiWorker:
                     self.is_processing = False
                     self.current_task = None
 
-                    result['operation'] = mode
+                    if mode in ('download', 'upload') and 'total_bytes' in result['progress']:
+                        result['progress'].update(
+                            percentage=100.0, transferred_bytes=result['progress']['total_bytes'],
+                            bytes_per_second=0.0, eta_seconds=0)
                     result['status'] = 'Success'
                     result['message'] = log_message
                     return result
@@ -228,7 +225,6 @@ class HfApiWorker:
                     self.is_processing = False
                     self.current_task = None
 
-                    result['operation'] = mode
                     result['status'] = 'Failed'
                     result['message'] = log_message
                     return result
@@ -236,19 +232,16 @@ class HfApiWorker:
             # Still processing - return appropriate status message
             if mode:
                 if mode == 'upload':
-                    result['operation'] = mode
                     result['status'] = 'Uploading'
                     return result
                 elif mode == 'download':
-                    result['operation'] = mode
                     result['status'] = 'Downloading'
+                    result['message'] = self.current_progress.get('message', '')
                     return result
                 elif mode == 'delete':
-                    result['operation'] = mode
                     result['status'] = 'Deleting'
                     return result
                 elif mode in ['get_dataset_list', 'get_model_list']:
-                    result['operation'] = mode
                     result['status'] = 'Fetching'
                     return result
                 else:
@@ -277,7 +270,9 @@ class HfApiWorker:
         try:
             for _ in range(self._PROGRESS_DRAIN_BATCH):
                 try:
-                    latest_progress = self.progress_queue.get_nowait()
+                    request_id, progress = self.progress_queue.get_nowait()
+                    if request_id == self.job_id:
+                        latest_progress = progress
                 except queue.Empty:
                     break
         except Exception as e:
@@ -297,9 +292,6 @@ class HfApiWorker:
         try:
             logger.info(f'HF API worker process started with PID: {os.getpid()}')
             logger.info('Worker is ready and waiting for requests')
-
-            # Set progress queue for DataManager
-            DataManager.set_progress_queue(progress_queue)
 
             request_count = 0
             last_log_time = time.time()
@@ -326,6 +318,8 @@ class HfApiWorker:
                         request_count += 1
                         logger.info(f'*** Received HF API request #{request_count} ***')
 
+                        DataManager.set_progress_queue(
+                            _TaskProgressQueue(progress_queue, data['request_id']))
                         mode = data.get('mode')
                         repo_id = data.get('repo_id')
                         repo_type = data.get('repo_type')

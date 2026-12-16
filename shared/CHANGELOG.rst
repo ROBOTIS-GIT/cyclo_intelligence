@@ -2,6 +2,10 @@
 Changelog for package shared
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.1 (2026-12-16)
+------------------
+* None
+
 1.6.0 (2026-12-15)
 ------------------
 * Configured inference handoff source, control status and allowed model modes for SG2, BG2, W1 and W2.

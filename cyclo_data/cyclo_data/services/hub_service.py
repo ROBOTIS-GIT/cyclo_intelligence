@@ -23,23 +23,24 @@ Request routing (Part C2c-ui):
     (set / get / list / select_hf_endpoint). The store uses its own
     internal file lock, so cyclo_data's read-only resolve() is safe.
 
-HfApiWorker lifecycle (unchanged from orchestrator):
+HfApiWorker lifecycle:
   * Eager start on service __init__.
   * 2 Hz status poll → HFOperationStatus publish on /huggingface/status
     (topic name preserved for UI backwards compat).
   * Auto-shutdown after 5 idle cycles; lazy restart on next request.
-  * CANCEL runs non-blocking cleanup in a worker thread, then emits
-    three "Idle / stop" heartbeats so the UI progress bar resets.
+  * CANCEL stops the worker before publishing the job's "Idle / stop".
+    Admissions and polls use the same dedicated callback group.
 """
 
 import threading
-import time
 from typing import Optional
+
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
 from cyclo_data.hub.api_worker import HfApiWorker
 from cyclo_data.hub.endpoint_store import HFEndpointStore
 
-from interfaces.msg import DataOperationStatus, HFOperationStatus
+from interfaces.msg import DataOperationStatus, HFOperationStatus, HFTransferProgress
 from interfaces.srv import HfOperation
 
 
@@ -58,6 +59,7 @@ _REPO_TYPE_STR = {
 class HubService:
     SERVICE_NAME = '/data/hub'
     STATUS_TOPIC = '/huggingface/status'
+    TRANSFER_PROGRESS_TOPIC = '/huggingface/transfer_progress'
     STATUS_PERIOD_SEC = 0.5
     IDLE_TICKS_BEFORE_SHUTDOWN = 5
 
@@ -67,6 +69,8 @@ class HubService:
 
         self._hf_status_pub = node.create_publisher(
             HFOperationStatus, self.STATUS_TOPIC, 10)
+        self._transfer_progress_pub = node.create_publisher(
+            HFTransferProgress, self.TRANSFER_PROGRESS_TOPIC, 10)
 
         # Read-only fallback resolver. When a caller (e.g. the UI) invokes
         # /data/hub without inlining endpoint + token we consult the
@@ -79,21 +83,16 @@ class HubService:
         self._status_timer = None
         self._idle_count = 0
         self._last_status = None
-        self._cancel_in_progress = False
-        # Service callback (_callback) and the 2 Hz _status_timer_callback
-        # are both registered on io_callback_group which is a
-        # ReentrantCallbackGroup — under MultiThreadedExecutor they can
-        # fire concurrently. _state_lock serialises mutations of the
-        # worker handle, idle counter, last-status snapshot and the
-        # cancel flag so the timer can't tear `_api_worker = None` out
-        # from under a check-then-use in _handle_transfer.
+        # Serialize admission, polling and cancellation for this one worker
+        # without sharing the recorder's callback group. Shutdown runs outside ROS.
+        self._callback_group = MutuallyExclusiveCallbackGroup()
         self._state_lock = threading.Lock()
 
         self._server = node.create_service(
             HfOperation,
             self.SERVICE_NAME,
             self._callback,
-            callback_group=node.io_callback_group,
+            callback_group=self._callback_group,
         )
         node.get_logger().info(f'Service advertised: {self.SERVICE_NAME}')
 
@@ -118,7 +117,7 @@ class HubService:
         timer = self._node.create_timer(
             self.STATUS_PERIOD_SEC,
             self._status_timer_callback,
-            callback_group=self._node.io_callback_group,
+            callback_group=self._callback_group,
         )
         with self._state_lock:
             self._api_worker = worker
@@ -149,13 +148,6 @@ class HubService:
             response.message = f'Unknown repo_type: {request.repo_type}'
             return response
 
-        with self._state_lock:
-            if self._cancel_in_progress:
-                response.success = False
-                response.job_id = ''
-                response.message = 'HF API Worker is currently canceling'
-                return response
-
         if request.operation == HfOperation.Request.CANCEL:
             return self._handle_cancel(response)
 
@@ -163,22 +155,32 @@ class HubService:
 
     def _handle_cancel(self, response):
         with self._state_lock:
-            self._cancel_in_progress = True
+            worker = self._api_worker
+        if worker is None or not worker.is_busy():
+            response.success = False
+            response.message = 'No active Hugging Face transfer to cancel.'
+            return response
         try:
-            self._cleanup_worker_with_threading()
+            # A short transfer may already have finished since the last poll.
+            status = worker.check_task_status()
+            if not worker.is_busy() or not worker.is_alive():
+                self._publish_hf_status(status)
+                response.success = False
+                response.message = 'The Hugging Face transfer already ended.'
+                return response
+            response.job_id = worker.job_id
+            self._cleanup_worker()
+            status.update(operation='stop', status='Idle', message='Transfer cancelled.', progress={})
+            self._publish_hf_status(status)
             response.success = True
-            response.job_id = ''
-            response.message = 'Cancellation started.'
+            response.message = 'Transfer cancelled.'
             self._publish_data_status(
-                DataOperationStatus.CANCELLED, 'cancel', 'HF cancellation started.')
+                DataOperationStatus.CANCELLED, 'cancel', response.message, response.job_id)
         except Exception as exc:  # noqa: BLE001
             self._node.get_logger().error(f'Error during cancel: {exc}')
             response.success = False
             response.job_id = ''
             response.message = f'Cancel failed: {exc}'
-        finally:
-            with self._state_lock:
-                self._cancel_in_progress = False
         return response
 
     def _handle_transfer(self, request, response, op_str, repo_type_str):
@@ -206,11 +208,11 @@ class HubService:
             endpoint = entry.endpoint
             token = entry.token
 
-        # Snapshot the handle so the timer can't None it out between
-        # the is_alive / is_busy / send_request calls below.
         with self._state_lock:
             worker = self._api_worker
         if worker is None or not worker.is_alive():
+            if worker is not None:
+                self._cleanup_worker()
             self._node.get_logger().info('HF API Worker not running, restarting...')
             self._init_worker()
             with self._state_lock:
@@ -242,7 +244,7 @@ class HubService:
             self._node.get_logger().info(
                 f'HF API request sent: {op_str} {request.repo_id} via {endpoint}')
             response.success = True
-            response.job_id = ''  # HfApiWorker has no native async job_id
+            response.job_id = worker.job_id
             response.message = (
                 f'HF API request started: {op_str} for {request.repo_id} '
                 f'via {endpoint}'
@@ -251,6 +253,7 @@ class HubService:
                 DataOperationStatus.RUNNING,
                 f'{op_str}_{repo_type_str}',
                 response.message,
+                response.job_id,
             )
         else:
             self._node.get_logger().error('Failed to send request to HF API Worker')
@@ -273,6 +276,9 @@ class HubService:
             self._publish_hf_status(status)
 
             current = status.get('status', 'Unknown')
+            if current == 'Failed' and not worker.is_alive():
+                self._cleanup_worker()
+                return
             with self._state_lock:
                 last_status = self._last_status
                 last = (
@@ -308,16 +314,26 @@ class HubService:
         msg.local_path = status.get('local_path', '')
         msg.message = status.get('message', '')
         progress = status.get('progress', {})
-        msg.progress_current = progress.get('current', 0)
-        msg.progress_total = progress.get('total', 0)
+        msg.progress_current = min(65535, progress.get('current', 0))
+        msg.progress_total = min(65535, progress.get('total', 0))
         msg.progress_percentage = progress.get('percentage', 0.0)
+        if status.get('job_id'):
+            detail = HFTransferProgress()
+            detail.job_id = status['job_id']
+            detail.state = msg
+            detail.repo_type = status.get('repo_type', '')
+            detail.transferred_bytes = progress.get('transferred_bytes', 0)
+            detail.total_bytes = progress.get('total_bytes', 0)
+            detail.bytes_per_second = progress.get('bytes_per_second', 0.0)
+            detail.eta_seconds = progress.get('eta_seconds', -1)
+            self._transfer_progress_pub.publish(detail)
         self._hf_status_pub.publish(msg)
 
-    def _publish_data_status(self, status: int, stage: str, message: str) -> None:
+    def _publish_data_status(self, status: int, stage: str, message: str, job_id: str) -> None:
         msg = DataOperationStatus()
         msg.operation_type = DataOperationStatus.OP_HF
         msg.status = status
-        msg.job_id = ''
+        msg.job_id = job_id
         msg.progress_percentage = 0.0
         msg.stage = stage
         msg.message = message
@@ -327,62 +343,6 @@ class HubService:
     # Cleanup
     # ------------------------------------------------------------------
 
-    def _cleanup_worker_with_threading(self):
-        """Non-blocking cleanup — matches the orchestrator behaviour."""
-        # Atomically detach the handles so a concurrent _callback /
-        # _status_timer_callback can't grab them mid-teardown. The actual
-        # worker.stop() runs on a daemon thread outside the lock because
-        # it can block on the child-process join.
-        with self._state_lock:
-            timer = self._status_timer
-            worker = self._api_worker
-            self._status_timer = None
-            self._api_worker = None
-
-        if timer is None and worker is None:
-            self._node.get_logger().info('No HF API components to cleanup')
-            return
-
-        def cleanup():
-            try:
-                if timer is not None:
-                    timer.cancel()
-                if worker is not None:
-                    worker.stop()
-                self._node.get_logger().info('HF API Worker cleaned up successfully')
-            except Exception as exc:  # noqa: BLE001
-                self._node.get_logger().error(f'Error in cleanup thread: {exc}')
-
-        try:
-            self._node.get_logger().info('Starting non-blocking HF API Worker cleanup...')
-            thread = threading.Thread(target=cleanup, daemon=True)
-            thread.start()
-
-            # Three "Idle / stop" heartbeats so the UI progress widget resets
-            # (preserves the original orchestrator behaviour).
-            for _ in range(3):
-                self._publish_hf_status({
-                    'status': 'Idle',
-                    'operation': 'stop',
-                    'repo_id': '',
-                    'local_path': '',
-                    'message': 'Canceled by stop command',
-                    'progress': {'current': 0, 'total': 0, 'percentage': 0.0},
-                })
-                time.sleep(0.5)
-        except Exception as exc:  # noqa: BLE001
-            self._node.get_logger().error(
-                f'Error starting non-blocking HF API Worker cleanup: {exc}')
-            # Inline fall-back — handles are already detached.
-            try:
-                if timer is not None:
-                    timer.cancel()
-                if worker is not None:
-                    worker.stop()
-            except Exception as inner:  # noqa: BLE001
-                self._node.get_logger().error(
-                    f'Error cleaning up HF API Worker (fallback): {inner}')
-
     def _cleanup_worker(self):
         with self._state_lock:
             timer = self._status_timer
@@ -391,9 +351,7 @@ class HubService:
             self._api_worker = None
         try:
             if timer is not None:
-                timer.cancel()
+                self._node.destroy_timer(timer)
+        finally:
             if worker is not None:
                 worker.stop()
-            self._node.get_logger().info('HF API Worker cleaned up successfully')
-        except Exception as exc:  # noqa: BLE001
-            self._node.get_logger().error(f'Error cleaning up HF API Worker: {exc}')

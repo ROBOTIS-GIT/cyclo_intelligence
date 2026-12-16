@@ -37,6 +37,7 @@ from cyclo_data.hub.progress_tracker import (
     HuggingFaceLogCapture,
     HuggingFaceProgressTqdm,
 )
+from cyclo_data.hub.transfer_progress import TransferProgress, UploadProgressStream
 # NOTE: cyclo_data importing from orchestrator.internal.* is a layering
 # violation — device_manager fits better in shared/ since it's
 # robot-agnostic. Tracking as a follow-up; for now mirror the actual
@@ -1786,6 +1787,7 @@ class DataManager:
         import select
         import signal
         import subprocess
+        import termios
 
         if local_dir:
             save_dir = Path(local_dir) / repo_id
@@ -1808,6 +1810,14 @@ class DataManager:
             '--repo-type', repo_type,
             '--local-dir', str(save_dir),
         ]
+        progress = None
+        if DataManager._progress_queue is not None:
+            progress = TransferProgress.for_download(
+                repo_id, repo_type, save_dir, endpoint, token, DataManager._progress_queue)
+            if progress:
+                # Keep the download and the size estimate on the same revision.
+                cmd.extend(['--revision', progress.revision])
+                progress.publish()
         print(
             f'Starting download of {repo_id} ({repo_type}) from '
             f'{endpoint or "<default endpoint>"} via hf CLI'
@@ -1838,6 +1848,10 @@ class DataManager:
 
         master_fd, slave_fd = pty.openpty()
         try:
+            if progress:
+                # New PTYs have zero rows and columns. The Hub CLI can hide
+                # its progress bars when there is no space to render them.
+                termios.tcsetwinsize(slave_fd, (24, 120))
             proc = subprocess.Popen(
                 cmd,
                 stdout=slave_fd,
@@ -1895,7 +1909,11 @@ class DataManager:
                     line = ansi_re.sub('', raw.decode('utf-8', errors='replace')).strip()
                     if not line:
                         continue
+                    if progress:
+                        progress.read_line(line)
                     print(f'[hf cli] {line}')
+                if progress:
+                    progress.publish()
         finally:
             try:
                 os.close(master_fd)
@@ -2134,22 +2152,24 @@ class DataManager:
 
             print(f'Uploading folder {local_dir} to repository {repo_id}')
 
-            # Capture stdout for logging
-            from contextlib import redirect_stdout
+            from contextlib import redirect_stderr, redirect_stdout
+            import sys
 
-            # Use log capture with progress queue
-            log_capture = HuggingFaceLogCapture(progress_queue=DataManager._progress_queue)
-
-            with redirect_stdout(log_capture):
-                # Upload folder contents via the HfApi instance so it picks up
-                # the per-call endpoint+token without touching env vars.
-                api.upload_large_folder(
-                    repo_id=repo_id,
-                    folder_path=local_dir,
-                    repo_type=repo_type,
-                    print_report=True,
-                    print_report_every=1,
-                )
+            progress = TransferProgress.for_upload(local_dir, DataManager._progress_queue)
+            if progress:
+                progress.publish()
+            args = dict(repo_id=repo_id, folder_path=local_dir, repo_type=repo_type)
+            if hasattr(api, 'upload_large_folder'):
+                capture = HuggingFaceLogCapture(
+                    progress_queue=DataManager._progress_queue, transfer=progress)
+                with redirect_stdout(capture):
+                    api.upload_large_folder(**args, print_report=True, print_report_every=1)
+            elif progress:
+                # Newer clients stream multi-commit folder uploads on stderr.
+                with redirect_stderr(UploadProgressStream(sys.stderr, progress)):
+                    api.upload_folder(**args)
+            else:
+                api.upload_folder(**args)
 
             # Create tag
             if repo_type == 'dataset':
