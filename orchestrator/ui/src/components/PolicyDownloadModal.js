@@ -16,7 +16,7 @@
 
 import React, { useState, useEffect } from 'react';
 import clsx from 'clsx';
-import { useSelector } from 'react-redux';
+import useHubDownload from '../hooks/useHubDownload';
 import toast from 'react-hot-toast';
 import {
   MdOutlineFileDownload,
@@ -27,7 +27,7 @@ import {
 } from 'react-icons/md';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 import TokenInputPopup from './TokenInputPopup';
-import HFStatus from '../constants/HFStatus';
+import TransferProgress, { DownloadStatusText } from './TransferProgress';
 import { DEFAULT_PATHS } from '../constants/paths';
 
 const HUGGINGFACE_ENDPOINT = 'https://huggingface.co';
@@ -116,14 +116,12 @@ const STYLES = {
 };
 
 const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
-  const hfStatus = useSelector((state) => state.editDataset.hfStatus);
-
   const { controlHfServer, registerHFUser } = useRosServiceCaller();
 
   // Local states
   const [repoId, setRepoId] = useState('');
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [finalStatus, setFinalStatus] = useState(null);
+  const download = useHubDownload(controlHfServer, repoId.trim(), 'model', DEFAULT_PATHS.HF_MODEL_DOWNLOAD_PATH);
+  const { isDownloading } = download;
   const [showTokenSection, setShowTokenSection] = useState(false);
   const [showTokenPopup, setShowTokenPopup] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -133,11 +131,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
   const [repoValidation, setRepoValidation] = useState({ isValid: false, message: '' });
 
   // Computed values
-  const isHfStatusReady =
-    hfStatus === HFStatus.IDLE || hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED;
-
-  const downloadButtonEnabled =
-    !isDownloading && repoId?.trim() && repoValidation.isValid && isHfStatusReady;
+  const downloadButtonEnabled = download.canDownload && repoId.trim() && repoValidation.isValid;
 
   const canCloseModal = !isDownloading;
 
@@ -179,77 +173,16 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
     setRepoValidation(validation);
   };
 
-  // Download operation
-  const handleDownloadPolicy = async () => {
-    if (!repoId || repoId.trim() === '') {
-      toast.error('Please enter a Repository ID');
-      return;
-    }
-
-    // Additional validation check
-    const validation = validateHfRepoId(repoId.trim());
-    if (!validation.isValid) {
-      toast.error(`Invalid repository ID: ${validation.message}`);
-      return;
-    }
-
-    setIsDownloading(true);
-    try {
-      const trimmedRepoId = repoId.trim();
-      const result = await controlHfServer('download', trimmedRepoId, 'model');
-      console.log('Download policy result:', result);
-
-      toast.success(`Policy download started for ${trimmedRepoId}!`);
-
-      // Call the completion callback if provided
-      if (onDownloadComplete) {
-        onDownloadComplete(trimmedRepoId);
-      }
-    } catch (error) {
-      console.error('Error downloading policy:', error);
-      toast.error(`Failed to download policy: ${error.message}`);
-    } finally {
-      setIsDownloading(false);
-    }
-  };
-
-  const handleCancelDownload = async () => {
-    try {
-      const result = await controlHfServer('cancel', repoId, 'model');
-      console.log('Cancel download result:', result);
-      toast.success(`Cancelling download...`);
-    } catch (error) {
-      console.error('Error canceling download:', error);
-      toast.error(`Failed to cancel download: ${error.message}`);
-    }
-  };
-
-  // Handle finish button click
   const handleFinish = () => {
-    if (onDownloadComplete && finalStatus === HFStatus.SUCCESS) {
-      onDownloadComplete(repoId.trim());
-    }
+    if (download.completed) onDownloadComplete?.(repoId.trim());
     onClose();
   };
-
-  // Track HF status updates
-  useEffect(() => {
-    if (hfStatus === HFStatus.DOWNLOADING) {
-      setIsDownloading(true);
-      setFinalStatus(null);
-    } else if (hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED) {
-      setIsDownloading(false);
-      setFinalStatus(hfStatus);
-    }
-  }, [hfStatus]);
 
   // Reset form when modal closes
   useEffect(() => {
     if (!isOpen) {
       setRepoId('');
       setRepoValidation({ isValid: false, message: '' });
-      setIsDownloading(false);
-      setFinalStatus(null);
       setShowTokenSection(false);
     }
   }, [isOpen]);
@@ -326,7 +259,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                       <span>
                         Will be saved to:{' '}
                         <span className="font-mono text-blue-700">
-                          {DEFAULT_PATHS.POLICY_MODEL_PATH}
+                          {DEFAULT_PATHS.HF_MODEL_DOWNLOAD_PATH}/{repoId.trim()}
                         </span>
                       </span>
                     </div>
@@ -350,7 +283,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                           'bg-gray-300 text-gray-500 cursor-not-allowed': !downloadButtonEnabled,
                         }
                       )}
-                      onClick={handleDownloadPolicy}
+                      onClick={download.start}
                       disabled={!downloadButtonEnabled}
                     >
                       <MdOutlineFileDownload className="w-5 h-5" />
@@ -364,7 +297,8 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                           STYLES.cancelButton,
                           'bg-red-500 text-white hover:bg-red-600'
                         )}
-                        onClick={handleCancelDownload}
+                        disabled={!download.canCancel}
+                        onClick={download.cancel}
                       >
                         Cancel
                       </button>
@@ -374,10 +308,13 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                     {isDownloading && (
                       <div className="flex items-center gap-2">
                         <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-blue-600"></div>
-                        <span className="text-sm text-gray-500">Downloading...</span>
+                        <span className="text-sm text-gray-500"><DownloadStatusText repoId={repoId.trim()} /></span>
                       </div>
                     )}
                   </div>
+                  {isDownloading && (
+                    <TransferProgress operation="download" repoType="model" repoId={repoId.trim()} />
+                  )}
                 </div>
 
                 {/* Token Registration Section (Collapsible) */}
@@ -439,7 +376,7 @@ const PolicyDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
 
             {/* Modal Footer */}
             <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-200">
-              {finalStatus === HFStatus.SUCCESS && (
+              {download.completed && (
                 <button
                   onClick={handleFinish}
                   className="px-4 py-2 text-sm font-medium rounded-md transition-colors bg-blue-500 text-white hover:bg-blue-600"

@@ -9,6 +9,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BrowserItem.msg"
   "msg/DataOperationStatus.msg"
   "msg/DatasetInfo.msg"
+  "msg/HFTransferProgress.msg"
   "msg/HFOperationStatus.msg"
   "msg/InferenceStatus.msg"
   "msg/RecordingStatus.msg"

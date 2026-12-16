@@ -92,9 +92,10 @@ class HuggingFaceLogCapture(io.StringIO):
     queue.
     """
 
-    def __init__(self, progress_queue=None):
+    def __init__(self, progress_queue=None, transfer=None):
         super().__init__()
         self.captured_output = []
+        self.transfer = transfer
         self.progress_queue = progress_queue
 
     def write(self, text):
@@ -225,7 +226,10 @@ class HuggingFaceLogCapture(io.StringIO):
                         # the upload — progress updates are advisory and
                         # the consumer always reads the latest one anyway.
                         try:
-                            self.progress_queue.put_nowait(progress_data)
+                            if self.transfer:
+                                self.transfer.upload_report(line, progress_data)
+                            else:
+                                self.progress_queue.put_nowait(progress_data)
                         except queue.Full:
                             pass
                         print('📊 Upload Progress: '

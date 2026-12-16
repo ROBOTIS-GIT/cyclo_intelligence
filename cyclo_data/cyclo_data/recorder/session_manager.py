@@ -36,6 +36,7 @@ from interfaces.msg import RecordingStatus
 from cyclo_data.recorder.recording_log import recording_message
 from shared.inference_recording import RECORDING_ROOT, allocate_folder, folder_name
 from cyclo_data.hub.progress_tracker import HuggingFaceLogCapture
+from cyclo_data.hub.transfer_progress import TransferProgress, UploadProgressStream
 # NOTE: cyclo_data importing from orchestrator.internal.* is a layering
 # violation — device_manager fits better in shared/ since it's
 # robot-agnostic. Tracking as a follow-up; for now mirror the actual
@@ -1777,8 +1778,10 @@ class DataManager:
         import ctypes
         import os
         import pty
+        import re
         import select
         import signal
+        import termios
 
         if local_dir:
             save_dir = Path(local_dir) / repo_id
@@ -1801,6 +1804,14 @@ class DataManager:
             '--repo-type', repo_type,
             '--local-dir', str(save_dir),
         ]
+        progress = None
+        if DataManager._progress_queue is not None:
+            progress = TransferProgress.for_download(
+                repo_id, repo_type, save_dir, endpoint, token, DataManager._progress_queue)
+            if progress:
+                # Keep the download and the size estimate on the same revision.
+                cmd.extend(['--revision', progress.revision])
+                progress.publish()
         DataManager._logger.info('Downloading %s (%s) via hf CLI', repo_id, repo_type)
 
         # Child becomes a process-group leader + dies if our worker dies.
@@ -1830,18 +1841,34 @@ class DataManager:
         master_fd, slave_fd = pty.openpty()
         with os.fdopen(master_fd, 'rb', buffering=0) as output:
             with os.fdopen(slave_fd, 'wb', buffering=0) as terminal:
+                if progress:
+                    # The CLI hides its progress bar on a zero-sized terminal.
+                    termios.tcsetwinsize(terminal, (24, 120))
                 proc = subprocess.Popen(
                     cmd, stdout=terminal, stderr=terminal, stdin=subprocess.DEVNULL,
                     env=env, preexec_fn=_preexec, close_fds=True,
                 )
-            # Drain without accumulating an unbounded line or echoing credentials.
-            while proc.poll() is None:
+
+            # Parse progress without echoing CLI output or retaining unbounded lines.
+            ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+            pending = b''
+            while True:
                 try:
                     ready, _, _ = select.select([output], [], [], 1.0)
-                    if ready and not output.read(8192):
-                        break
+                    data = output.read(8192) if ready else None
                 except OSError:
                     break  # A closed PTY can return EIO instead of EOF.
+                if data == b'' or (not ready and proc.poll() is not None):
+                    break
+                if progress:
+                    if data:
+                        # tqdm updates in place with CR, including across PTY reads.
+                        lines = (pending + data).replace(b'\r', b'\n').split(b'\n')
+                        pending = lines.pop()[:8192]
+                        for line in lines:
+                            progress.read_line(ansi.sub('', line.decode('utf-8', errors='replace')).strip())
+                    progress.publish()
+
         return_code = proc.wait()
         if return_code == 0:
             DataManager._logger.info('Download completed: %s', repo_id)
@@ -2066,22 +2093,24 @@ class DataManager:
 
             DataManager._logger.info('Uploading %s (%s)', repo_id, repo_type)
 
-            # Capture stdout for logging
-            from contextlib import redirect_stdout
+            from contextlib import redirect_stderr, redirect_stdout
+            import sys
 
-            # Use log capture with progress queue
-            log_capture = HuggingFaceLogCapture(progress_queue=DataManager._progress_queue)
-
-            with redirect_stdout(log_capture):
-                # Upload folder contents via the HfApi instance so it picks up
-                # the per-call endpoint+token without touching env vars.
-                api.upload_large_folder(
-                    repo_id=repo_id,
-                    folder_path=local_dir,
-                    repo_type=repo_type,
-                    print_report=True,
-                    print_report_every=1,
-                )
+            progress = TransferProgress.for_upload(local_dir, DataManager._progress_queue)
+            if progress:
+                progress.publish()
+            args = dict(repo_id=repo_id, folder_path=local_dir, repo_type=repo_type)
+            if hasattr(api, 'upload_large_folder'):
+                capture = HuggingFaceLogCapture(
+                    progress_queue=DataManager._progress_queue, transfer=progress)
+                with redirect_stdout(capture):
+                    api.upload_large_folder(**args, print_report=True, print_report_every=1)
+            elif progress:
+                # Newer clients stream multi-commit folder uploads on stderr.
+                with redirect_stderr(UploadProgressStream(sys.stderr, progress)):
+                    api.upload_folder(**args)
+            else:
+                api.upload_folder(**args)
 
             # Create tag
             if repo_type == 'dataset':

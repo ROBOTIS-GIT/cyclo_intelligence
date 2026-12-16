@@ -2,9 +2,14 @@
 Changelog for package orchestrator
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.1 (2026-12-16)
+------------------
+* None
+
+1.6.0 (2026-12-15)
 ------------------
 * Route UI and leader recording commands to the prepared Record task independently of inference state.
+* Coordinate optional inference recording with Start, Stop, Clear and teleop handoff without saving or discarding the manual session.
 * Reconcile recording acknowledgements by request ID and target discards to the current task and episode.
 * Contributors: Taehyeong Kim
 

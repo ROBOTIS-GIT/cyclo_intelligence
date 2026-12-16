@@ -218,7 +218,7 @@ Dataset editing page.
   },
   editDataset: {
     selectedDatasets: [],
-    hfOperationStatus: { /* HFOperationStatus */ }
+    hfTransfer: { /* job identity, operation status and byte estimates */ }
   }
 }
 ```
@@ -237,6 +237,8 @@ ROS2 topic subscription management hook.
 | `/task/status` | TaskStatus | Recording status |
 | `/training/status` | TrainingStatus | Training status |
 | `/heartbeat` | Empty | Server heartbeat |
+| `/huggingface/transfer_progress` | HFTransferProgress | Job-scoped transfer state and byte estimates |
+| `/huggingface/status` | HFOperationStatus | Fallback for older servers |
 
 ---
 
@@ -251,7 +253,7 @@ ROS2 service call hook.
 | `/training/send_command` | SendTrainingCommand | Training control |
 | `/browse_file` | BrowseFile | File browser |
 | `/data/edit` | EditDataset | Dataset editing |
-| `/control_hf_server` | ControlHfServer | HuggingFace control |
+| `/data/hub` | HfOperation | Hugging Face upload, download and cancellation |
 
 ---
 

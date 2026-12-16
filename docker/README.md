@@ -160,11 +160,20 @@ Follow upstream's separate evaluation setup and review the benchmark code and
 asset licenses. An inference worker image is not a simulator evaluation image.
 Source selection does not change model-weight or third-party license terms.
 
+### Upgrading from 1.6.0 to 1.6.1
+
+Finish any active transfers or recordings and stop inference before updating.
+Use the matching core image or run `./docker/container.sh start --build` to
+rebuild the UI, `cyclo_data` and generated ROS interfaces together. A UI-only
+build does not add the new `/huggingface/transfer_progress` topic or update
+the Hub file-locking dependency. Existing 1.6.0 model Workers do not need a
+rebuild for this change.
+
 ### Upgrading from 1.5.1 to 1.6.0
 
 Finish or discard the current episode and stop inference before updating.
 Rebuild the core and selected Workers as described above. Rebuild external
-clients of `RecordingCommand`, `SendCommand`, and `StartConversion` against
+clients of `RecordingCommand`, `InferenceCommand`, `EditDataset`, `SendCommand`, and `StartConversion` against
 the new service definitions; do not mix generated interfaces across releases.
 Recording now uses the task prepared in the Record tab, including during
 inference. Existing datasets and evaluation manifests do not need migration.

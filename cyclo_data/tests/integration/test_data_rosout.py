@@ -81,9 +81,9 @@ def test_conversion_and_upload_failures_reach_rosout(tmp_path):
         (episode / '0_0.mcap').touch()  # Discovery needs metadata.yaml beside it.
         job = call(StartConversion, conversion.START_SERVICE_NAME,
                    dataset_path=str(episode.parent), robot_type='omy_f3m')
-        call(HfOperation, hub.SERVICE_NAME, operation=HfOperation.Request.UPLOAD,
-             repo_id='audit/example', local_dir=str(tmp_path), repo_type=HfOperation.Request.DATASET,
-             token=token, endpoint=f'http://127.0.0.1:{server.server_port}')
+        transfer = call(HfOperation, hub.SERVICE_NAME, operation=HfOperation.Request.UPLOAD,
+                        repo_id='audit/example', local_dir=str(tmp_path), repo_type=HfOperation.Request.DATASET,
+                        token=token, endpoint=f'http://127.0.0.1:{server.server_port}')
 
         def errors():
             return [m.msg for m in messages if m.name == node.get_name() and m.level >= Log.ERROR]
@@ -102,6 +102,8 @@ def test_conversion_and_upload_failures_reach_rosout(tmp_path):
         assert len(failures) == 2, failures
         assert any(job.job_id in msg and 'Stage 1/' in msg and str(episode / 'metadata.yaml') in msg
                    for msg in failures), failures
+        assert transfer.job_id
+        assert any('HF upload queued' in m.msg and transfer.job_id in m.msg for m in messages)
         assert any('HF upload failed:' in msg and 'HTTP 401' in msg and 'repo=audit/example' in msg
-                   for msg in failures), failures
+                   and transfer.job_id in msg for msg in failures), failures
         assert not any(token in m.msg or body in m.msg for m in messages)

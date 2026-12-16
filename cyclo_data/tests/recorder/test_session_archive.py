@@ -24,6 +24,7 @@ with isolated_imports() as (stub, load):
     stub("cyclo_data.hub.progress_tracker", HuggingFaceLogCapture=_Dummy)
     session_manager = load("cyclo_data.recorder.session_manager")
     DataManager = session_manager.DataManager
+    api_worker = load("cyclo_data.hub.api_worker")
 
 
 class _VanishingPath:
@@ -808,3 +809,94 @@ def test_archive_writes_korean_subtask_instruction_as_utf8(tmp_path):
     raw = (out / "episode_info.json").read_text(encoding="utf-8")
     assert "\ud654\uc7a5\ud488 \uc9d1\uae30" in raw
     assert "\\ud654" not in raw
+
+
+@pytest.mark.parametrize('operation', ['download', 'upload'])
+def test_hf_worker_discards_late_progress_on_retry(monkeypatch, operation):
+    from queue import Queue
+
+    worker = api_worker.HfApiWorker()
+    monkeypatch.setattr(worker, 'is_alive', lambda: True)
+    worker.input_queue = Queue()
+    worker.output_queue = Queue()
+    worker.progress_queue = Queue()
+    request = {'mode': operation, 'repo_id': 'owner/model', 'repo_type': 'model',
+               'local_dir': '/workspace/model/rldx/custom', 'token': 'do-not-publish'}
+    assert worker.send_request(request)
+    job_id = worker.input_queue.get_nowait()['request_id']
+    assert job_id and job_id == worker.job_id
+    old = api_worker._TaskProgressQueue(worker.progress_queue, job_id)
+    if operation == 'download':
+        old.put_nowait({'message': 'Checking files and local cache...'})
+        assert worker.check_task_status()['message'] == 'Checking files and local cache...'
+    old.put_nowait({'percentage': 75.0, 'transferred_bytes': 75, 'total_bytes': 100})
+    running = worker.check_task_status()
+    assert running['job_id'] == job_id
+    assert running['repo_type'] == 'model'
+    assert running['local_path'] == request['local_dir']
+    assert request['token'] not in str(running)
+    assert running['progress']['percentage'] == 75
+    assert not running['message']
+    worker.output_queue.put_nowait(('success', 'done'))
+    finished = worker.check_task_status()
+    assert finished['job_id'] == job_id
+    assert finished['progress']['percentage'] == 100
+    assert worker.check_task_status()['job_id'] == ''
+    assert worker.send_request(request)
+    assert worker.job_id and worker.job_id != job_id
+    old.put_nowait({'percentage': 90.0})
+    assert worker.check_task_status()['progress']['percentage'] == 0
+    monkeypatch.setattr(worker, 'is_alive', lambda: False)
+    failed = worker.check_task_status()
+    assert failed['job_id'] == worker.job_id
+    assert failed['status'] == 'Failed'
+    assert failed['local_path'] == request['local_dir']
+
+
+@pytest.mark.parametrize('repo_type', ['model', 'dataset'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_upload_api_and_progress(monkeypatch, tmp_path, repo_type, legacy):
+    from queue import Queue
+    from unittest.mock import Mock
+
+    method = 'upload_large_folder' if legacy else 'upload_folder'
+    api = Mock(spec=['whoami', 'create_repo', 'create_tag', method])
+    api.whoami.return_value = {'name': 'owner'}
+    monkeypatch.setattr(session_manager, 'HfApi', lambda **kwargs: api)
+    updates = Queue()
+    monkeypatch.setattr(DataManager, '_progress_queue', updates)
+    (tmp_path / 'README.md').write_text('hello')
+    (tmp_path / 'weights').write_bytes(b'x' * 995)
+    assert DataManager.upload_huggingface_repo('owner/test', repo_type, tmp_path)
+    assert updates.get_nowait()['total_bytes'] == 1000
+    extra = {'print_report': True, 'print_report_every': 1} if legacy else {}
+    getattr(api, method).assert_called_once_with(
+        repo_id='owner/test', repo_type=repo_type, folder_path=tmp_path, **extra)
+    assert api.create_tag.called == (repo_type == 'dataset')
+
+
+def test_download_cli_initializes_terminal_size_when_tracking(tmp_path, monkeypatch):
+    from subprocess import Popen
+    from termios import tcgetwinsize
+    from unittest.mock import Mock, patch
+
+    from cyclo_data.hub.transfer_progress import TransferProgress
+
+    tracker = Mock(revision='1' * 40)
+    monkeypatch.setattr(DataManager, '_progress_queue', object())
+    child = Mock(spec=Popen)
+    child.poll.return_value = child.wait.return_value = 0
+
+    def launch(command, *, stdout, **kwargs):
+        assert command[-2:] == ['--revision', tracker.revision]
+        assert all(tcgetwinsize(stdout))
+        return child
+
+    with (
+        patch.object(TransferProgress, 'for_download', return_value=tracker),
+        patch('subprocess.Popen', side_effect=launch) as start,
+    ):
+        result = DataManager.download_huggingface_repo('owner/repo', local_dir=tmp_path)
+
+    assert result == str(tmp_path / 'owner/repo')
+    start.assert_called_once()

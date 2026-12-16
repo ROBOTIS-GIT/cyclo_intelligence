@@ -2,9 +2,16 @@
 Changelog for package interfaces
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.1 (2026-12-16)
+------------------
+* Added ``HFTransferProgress`` on ``/huggingface/transfer_progress`` with the job ID returned by ``/data/hub``, transfer status, 64-bit byte counts, speed and estimated time remaining.
+* Kept the existing ``/huggingface/status`` topic and ``HfOperation`` service fields unchanged.
+* Contributors: Seungwoo Lim, Taehyeong Kim
+
+1.6.0 (2026-12-15)
 ------------------
 * Added request IDs, result lookup and archive state to RecordingCommand.
+* Added handoff readiness and a conditional resume token to InferenceCommand so a stale request cannot resume a cancelled handoff.
 * Added revision-checked single-episode deletion to EditDataset for Review Episodes.
 * Added an optional conversion output name to SendCommand and StartConversion. Rebuild clients and servers together.
 * Contributors: Taehyeong Kim

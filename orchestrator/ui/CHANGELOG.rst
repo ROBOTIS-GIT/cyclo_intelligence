@@ -2,10 +2,17 @@
 Changelog for package cyclo-ui
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.1 (2026-12-16)
 ------------------
-* Combined Record and Inference in Operate with resizable camera and monitor panels, configurable camera layout, and local recording audio cues.
-* Removed Try Results and the separate inference recording controls.
+* Added a shared progress display for Hugging Face transfers in Data Tools and the model and dataset download dialogs.
+* Distinguished file and cache checks from active downloads and indicated when the total size was unavailable.
+* Restored the active transfer's repository and destination when opening another browser tab. Ignored late updates from cancelled or completed jobs.
+* Contributors: Seungwoo Lim, Taehyeong Kim
+
+1.6.0 (2026-12-15)
+------------------
+* Combined the Record and Inference tabs in Record & Inference, with resizable camera and monitor panels, drag-to-reorder camera views, and local recording audio cues.
+* Removed Try Results. Added an optional Record checkbox for Real Robot Deploy; the Record tab still controls manual capture.
 * Added deletion with episode renumbering in Review Episodes and editable dataset names in Convert Dataset.
 * Aligned the Apps, Manager and Intelligence shortcuts with Cyclo Manager when browsing from another device.
 * Contributors: Taehyeong Kim

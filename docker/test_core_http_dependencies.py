@@ -19,12 +19,15 @@ def http_requirements(arch):
         if line.startswith("RUN ") and "pip install" in line and "huggingface_hub" in line
     )
     return [arg for arg in shlex.split(command)
-            if arg.startswith(("huggingface_hub", "httpcore"))]
+            if arg.startswith(("huggingface_hub", "httpcore", "filelock"))]
 
 
 @pytest.mark.parametrize("arch", ["amd64", "arm64"])
 def test_core_resolves_httpcore_together_with_hub(arch):
-    assert "httpcore>=1.0.9,<2" in http_requirements(arch)
+    requirements = http_requirements(arch)
+    assert "httpcore>=1.0.9,<2" in requirements
+    # An older inherited filelock fails during Hub download lock initialization.
+    assert "filelock>=4.2.1,<5" in requirements
 
 
 @pytest.mark.skipif(not os.environ.get("CYCLO_HTTP_WHEELHOUSE"),
@@ -49,7 +52,7 @@ def test_core_http_install_order_passes_pip_check(arch, tmp_path):
             os.environ["CYCLO_HTTP_WHEELHOUSE"], *requirements)
 
     # Reproduce the inherited HTTP stack and the Hub release from the ARM log.
-    install("httpx==0.28.1", "httpcore==1.0.8", "h11==0.14.0")
+    install("httpx==0.28.1", "httpcore==1.0.8", "h11==0.14.0", "filelock==3.13.1")
     install(*http_requirements(arch), "huggingface_hub==2.4.0", "httpx2==2.16.0")
     # cyclo_manager requirements observed in core-build-host.log, lines 966-992.
     install("fastapi==0.128.0", "uvicorn[standard]==0.40.0", "pydantic==2.12.5",
@@ -57,6 +60,12 @@ def test_core_http_install_order_passes_pip_check(arch, tmp_path):
             "requests-unixsocket==0.4.1", "httpx==0.27.2", "psutil>=5.9.0")
     install("-r", str(DOCKER_DIR / "supervisor_api/requirements.txt"))
     assert "No broken requirements found" in pip("check")
+    subprocess.run(
+        [python, "-I", "-c",
+         "from filelock import FileLock; "
+         "lock = FileLock('hub.lock', fallback_to_soft=False); lock.acquire(timeout=1); lock.release()"],
+        cwd=tmp_path, check=True,
+    )
     subprocess.run(
         [python, "-I", "-c", "from huggingface_hub import HfApi; "
          "import httpx, httpx2; HfApi(); httpx.Client().close(); httpx2.Client().close()"],

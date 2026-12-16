@@ -2,9 +2,14 @@
 Changelog for package shared
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.1 (2026-12-16)
+------------------
+* None
+
+1.6.0 (2026-12-15)
 ------------------
 * Configured inference handoff source, control status and allowed model modes for SG2, BG2, W1 and W2.
+* Added a shared recording contract to distinguish manual and inference tasks and their storage folders.
 * Contributors: Taehyeong Kim
 
 1.5.1 (2026-11-16)

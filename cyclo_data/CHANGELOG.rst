@@ -2,9 +2,18 @@
 Changelog for package cyclo_data
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1.6.0 (2026-11-23)
+1.6.1 (2026-12-16)
+------------------
+* Estimated Hugging Face download progress from the selected snapshot, including files already in the local cache. Kept downloads available when the Hub could not report the total size.
+* Tracked model and dataset uploads and downloads by job ID so retries do not reuse progress from a previous transfer.
+* Serialized transfer requests, status checks and cancellation for the shared Hub worker.
+* Contributors: Seungwoo Lim, Taehyeong Kim
+
+1.6.0 (2026-12-15)
 ------------------
 * Track recording command receipts separately from archive completion and guard against discarding the wrong episode.
+* Finalize the last segment and episode in one save request, and allow a pending completed episode to be saved without recording another segment.
+* Keep separate writers and episode numbering for manual and inference recordings while sharing camera input during overlapping capture.
 * Capture camera calibration separately from the recording stop path to avoid waiting for CameraInfo on save or discard.
 * Accept an optional conversion output folder stem while preserving the existing default and version suffixes.
 * Reject deletion if another client replaced or renumbered the reviewed episode.

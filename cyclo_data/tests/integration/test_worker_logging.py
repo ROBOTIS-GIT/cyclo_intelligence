@@ -10,6 +10,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+if not hasattr(pytest.importorskip('interfaces.msg'), 'RecordingStatus'):
+    pytest.skip('requires generated ROS interfaces', allow_module_level=True)
+
 from cyclo_data.converter.pipeline_worker import Mp4ConversionWorker
 from cyclo_data.hub.api_worker import HfApiWorker, _failure_detail
 from cyclo_data.recorder.session_manager import DataManager
@@ -23,6 +26,12 @@ def _wait_result(worker):
             return status
         time.sleep(0.02)
     pytest.fail('No terminal result')
+
+
+@pytest.fixture(autouse=True)
+def offline_transfers(monkeypatch):
+    # The download worker checks the snapshot size before starting the fake CLI.
+    monkeypatch.setenv('HF_HUB_OFFLINE', '1')
 
 
 def test_bag_discovery_only_reports_missing_inputs_when_no_episode_is_usable(tmp_path):
@@ -108,10 +117,12 @@ def test_hub_upload_warnings_do_not_replace_terminal_result(tmp_path):
     worker._worker_process_loop = _offline_hub
     assert worker.start()
     try:
-        for job, expected in [('first', 'Success'), ('second', 'Failed')]:
-            assert worker.send_request(dict(mode='upload', repo_id='audit/test', job_id=job,
+        jobs = []
+        for expected in ('Success', 'Failed'):
+            assert worker.send_request(dict(mode='upload', repo_id='audit/test',
                                             repo_type='dataset', local_dir=str(tmp_path)))
             status = _wait_result(worker)
+            jobs.append(status['job_id'])
             assert status['status'] == expected
             assert 'private-' not in status['message']
             assert not worker.is_busy() and worker.check_task_status()['status'] == 'Idle'
@@ -119,10 +130,11 @@ def test_hub_upload_warnings_do_not_replace_terminal_result(tmp_path):
         assert len(warnings) == 3
         assert 'README.md creation failed: OSError' in warnings[0]
         assert 'v2.1 tag creation failed: PermissionError' in warnings[1]
-        assert all('job_id=first' in warning for warning in warnings[:2])
-        assert 'job_id=second' in warnings[2]
+        assert all(jobs) and jobs[0] != jobs[1]
+        assert all(f'job_id={jobs[0]}' in warning for warning in warnings[:2])
+        assert f'job_id={jobs[1]}' in warnings[2]
         logger.error.assert_called_once()
-        assert 'job_id=second' in logger.error.call_args.args[0]
+        assert f'job_id={jobs[1]}' in logger.error.call_args.args[0]
         assert 'private-' not in str(logger.mock_calls)
     finally:
         worker.stop()
@@ -133,22 +145,33 @@ def test_failed_delete_is_not_reported_as_success():
     worker._worker_process_loop = _offline_hub
     assert worker.start()
     try:
-        assert worker.send_request(dict(mode='delete', repo_id='audit/test', job_id='rejected'))
+        assert worker.send_request(dict(mode='delete', repo_id='audit/test'))
         status = _wait_result(worker)
         assert status['status'] == 'Failed' and 'PermissionError' in status['message']
-        assert 'job_id=rejected' in worker.logger.error.call_args.args[0]
+        assert f'job_id={worker.job_id}' in worker.logger.error.call_args.args[0]
         assert 'private-delete' not in str(worker.logger.mock_calls)
     finally:
         worker.stop()
 
 
-def test_cli_output_is_drained_without_logging_secrets(tmp_path, capsys, caplog):
+@pytest.mark.parametrize('tracking', [False, True])
+def test_cli_output_is_drained_without_logging_secrets(tmp_path, capsys, caplog, monkeypatch, tracking):
+    from queue import Queue
+
+    from cyclo_data.hub.transfer_progress import TransferProgress
+
     popen = subprocess.Popen
+    updates = Queue() if tracking else None
+    tracker = TransferProgress('rev', 10**9, 0, updates)
+    monkeypatch.setattr(DataManager, '_progress_queue', updates)
+    monkeypatch.setattr(TransferProgress, 'for_download', lambda *args: tracker)
 
     def fake_cli(cmd, **kwargs):
         assert cmd[:2] == ['hf', 'download']
-        # Include a large line, a signed URL and credentials sent through the environment.
+        assert ('--revision' in cmd) == tracking
+        # Interleave a large line and credentials with an in-place progress bar.
         script = ('import os; print("x" * 1048576); print(os.environ["HF_ENDPOINT"]); '
+                  'print("\\r\\x1b[32mDownloading (incomplete total...): 25%|#| 250M/1G\\r", end=""); '
                   'print(os.environ["HF_TOKEN"])')
         return popen([sys.executable, '-c', script], **kwargs)
 
@@ -158,8 +181,10 @@ def test_cli_output_is_drained_without_logging_secrets(tmp_path, capsys, caplog)
             'audit/test', local_dir=tmp_path, token='private-token',
             endpoint='https://user:private-pass@example.invalid/?sig=private-key')
     assert result == str(tmp_path / 'audit/test')
+    assert tracker.completed == (250_000_000 if tracking else 0)
     captured = capsys.readouterr()
     assert 'private-' not in captured.out + captured.err + caplog.text
+    assert 'incomplete total' not in captured.out + captured.err + caplog.text
 
 
 def test_cli_missing_closes_both_pty_descriptors(tmp_path, monkeypatch):
@@ -186,12 +211,11 @@ def test_missing_libc_warning_reaches_parent_without_losing_download(tmp_path, m
     assert worker.start()
     try:
         assert worker.send_request(dict(mode='download', repo_id='audit/test',
-                                        repo_type='dataset', job_id='test-download',
-                                        local_dir=str(tmp_path)))
+                                        repo_type='dataset', local_dir=str(tmp_path)))
         assert _wait_result(worker)['status'] == 'Success'
         worker.logger.warning.assert_called_once()
         warning = worker.logger.warning.call_args.args[0]
-        assert 'PR_SET_PDEATHSIG' in warning and 'job_id=test-download' in warning
+        assert 'PR_SET_PDEATHSIG' in warning and f'job_id={worker.job_id}' in warning
         assert 'private-' not in warning
     finally:
         worker.stop()
