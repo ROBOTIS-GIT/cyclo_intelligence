@@ -17,30 +17,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import ModuleType
+from types import SimpleNamespace
 import sys
+
+import pytest
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
-
-
-def _stub_module(name: str, **attrs) -> None:
-    if name in sys.modules:
-        module = sys.modules[name]
-        for key, value in attrs.items():
-            setattr(module, key, value)
-        return
-
-    parts = name.split(".")
-    for idx in range(1, len(parts)):
-        parent = ".".join(parts[:idx])
-        sys.modules.setdefault(parent, ModuleType(parent))
-
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    sys.modules[name] = module
 
 
 class _Dummy:
@@ -48,20 +32,16 @@ class _Dummy:
         pass
 
 
-_stub_module("geometry_msgs.msg", Twist=_Dummy)
-_stub_module("nav_msgs.msg", Odometry=_Dummy)
-_stub_module("sensor_msgs.msg", JointState=_Dummy)
-_stub_module("trajectory_msgs.msg", JointTrajectory=_Dummy)
-_stub_module("rclpy.serialization", deserialize_message=lambda *args, **kwargs: None)
-_stub_module(
-    "rosbag2_py",
-    SequentialReader=_Dummy,
-    StorageOptions=_Dummy,
-    ConverterOptions=_Dummy,
-    StorageFilter=_Dummy,
-)
-
-from cyclo_data.recorder.replay_handler import ReplayDataHandler  # noqa: E402
+with pytest.MonkeyPatch.context() as _imports:
+    _imports.setitem(sys.modules, "geometry_msgs.msg", SimpleNamespace(Twist=_Dummy))
+    _imports.setitem(sys.modules, "nav_msgs.msg", SimpleNamespace(Odometry=_Dummy))
+    _imports.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(JointState=_Dummy))
+    _imports.setitem(sys.modules, "trajectory_msgs.msg", SimpleNamespace(JointTrajectory=_Dummy))
+    _imports.setitem(sys.modules, "rclpy.serialization", SimpleNamespace(
+        deserialize_message=lambda *args, **kwargs: None))
+    _imports.setitem(sys.modules, "rosbag2_py", SimpleNamespace(
+        SequentialReader=_Dummy, StorageOptions=_Dummy, ConverterOptions=_Dummy, StorageFilter=_Dummy))
+    from cyclo_data.recorder.replay_handler import ReplayDataHandler  # noqa: E402
 
 
 def test_missing_bag_replay_response_keeps_3d_viewer_fields(tmp_path):

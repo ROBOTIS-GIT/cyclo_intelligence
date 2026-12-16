@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import sys
 import threading
 import pytest
@@ -14,22 +14,7 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
 sys.path.insert(0, str(_REPO_ROOT / "orchestrator"))
-import cyclo_data  # noqa: E402
-import cyclo_data.converter  # noqa: E402
-import cyclo_data.hub  # noqa: E402
-
-
-def _stub_module(name: str, **attrs) -> None:
-    if name in sys.modules:
-        return
-    parts = name.split(".")
-    for idx in range(1, len(parts)):
-        parent = ".".join(parts[:idx])
-        sys.modules.setdefault(parent, ModuleType(parent))
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    sys.modules[name] = module
+sys.path.insert(0, str(_REPO_ROOT / "shared"))
 
 
 class _Dummy:
@@ -37,16 +22,19 @@ class _Dummy:
         pass
 
 
-_stub_module("huggingface_hub", HfApi=_Dummy)
-_stub_module("interfaces.msg", RecordingStatus=_Dummy)
-_stub_module(
-    "cyclo_data.hub.progress_tracker",
-    HuggingFaceLogCapture=_Dummy,
-    HuggingFaceProgressTqdm=_Dummy,
-)
-_stub_module("psutil", cpu_percent=lambda interval=None: 0.0)
+class _RecordingStatus:
+    READY = 0
+    RECORDING = 1
+    SAVING = 2
 
-from cyclo_data.recorder.session_manager import DataManager  # noqa: E402
+
+with pytest.MonkeyPatch.context() as _imports:
+    _imports.setitem(sys.modules, "huggingface_hub", SimpleNamespace(HfApi=_Dummy))
+    _imports.setitem(sys.modules, "interfaces.msg", SimpleNamespace(RecordingStatus=_RecordingStatus))
+    _imports.setitem(sys.modules, "cyclo_data.hub.progress_tracker", SimpleNamespace(
+        HuggingFaceLogCapture=_Dummy, HuggingFaceProgressTqdm=_Dummy))
+    _imports.setitem(sys.modules, "psutil", SimpleNamespace(cpu_percent=lambda interval=None: 0.0))
+    from cyclo_data.recorder.session_manager import DataManager  # noqa: E402
 
 
 class _VanishingPath:
