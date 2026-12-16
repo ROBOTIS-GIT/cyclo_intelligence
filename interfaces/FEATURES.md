@@ -175,17 +175,17 @@ Dataset metadata.
 ### HFOperationStatus
 **File**: `msg/HFOperationStatus.msg`
 
-HuggingFace operation status.
+Hugging Face operation status, also published on the legacy `/huggingface/status` topic.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `operation` | string | Operation type (upload/download/delete) |
-| `status` | string | Status (Idle/Uploading/Success/Failed) |
+| `operation` | string | Operation type (upload/download/stop) |
+| `status` | string | Status (Idle/Uploading/Downloading/Success/Failed) |
 | `repo_id` | string | Repository ID |
 | `local_path` | string | Local path |
 | `message` | string | Message |
-| `progress_current` | uint32 | Current progress |
-| `progress_total` | uint32 | Total progress |
+| `progress_current` | uint16 | Current file count (capped at 65535) |
+| `progress_total` | uint16 | Total file count (capped at 65535) |
 | `progress_percentage` | float32 | Progress (%) |
 
 ---
@@ -193,13 +193,20 @@ HuggingFace operation status.
 ### HFTransferProgress
 **File**: `msg/HFTransferProgress.msg`
 
-`/huggingface/transfer_progress` reports model and dataset uploads and downloads.
-`operation`, `repo_type` and `repo_id` identify the transfer. Download bytes
-include cached files. Upload totals use the local folder size. The Hub's
-reported upload bytes can be lower due to compression or deduplication.
-`percentage`, `bytes_per_second` and `eta_seconds` are estimates. An ETA of
--1 means no estimate is available. `/huggingface/status` remains authoritative
-for completion and cancellation.
+`/huggingface/transfer_progress` carries one complete snapshot per update.
+Match `job_id` to the accepted `/data/hub` response, not just to a repository
+name: a retry has a new ID. `repo_type` is `model` or `dataset`. The nested
+`state` is an `HFOperationStatus` with the repository ID and local directory.
+Use `state.status` for completion (`Success` or `Failed`), or `Idle` with
+`state.operation=stop` for cancellation. Do not join snapshots to another
+topic by arrival time.
+
+`transferred_bytes` and `total_bytes` include cached files for downloads.
+Upload totals use the local folder size and may exceed the bytes sent after
+compression or deduplication. A zero total means the size is being checked
+or unavailable; use `state.message` instead of displaying a byte percentage.
+`state.progress_percentage`, `bytes_per_second` and `eta_seconds` are estimates.
+An ETA of -1 means no estimate is available.
 
 ---
 

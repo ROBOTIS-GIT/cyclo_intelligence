@@ -5,6 +5,7 @@ import { configureStore } from '@reduxjs/toolkit';
 import { Provider } from 'react-redux';
 import taskReducer, { setInferenceTaskInfo, setRecordTaskInfo, setRecordStatus } from '../features/tasks/taskSlice';
 import rosConnectionManager from '../utils/rosConnectionManager';
+import editDatasetReducer, { receiveHFTransfer } from '../features/editDataset/editDatasetSlice';
 import {
   buildInitialPoseSyncTaskInfo,
   buildPolicySelectionTaskInfo,
@@ -31,12 +32,59 @@ describe('pose command connection lifetime', () => {
   function setup(taskContext) {
     store = configureStore({ reducer: {
       tasks: taskReducer,
-      training: () => ({}), editDataset: () => ({}), ui: () => ({}),
+      training: () => ({}), editDataset: editDatasetReducer, ui: () => ({}),
       ros: () => ({ rosbridgeUrl: 'ws://test' }),
     } });
     const wrapper = ({ children }) => <Provider store={store}>{children}</Provider>;
     return renderHook(() => useRosServiceCaller(taskContext), { wrapper }).result;
   }
+
+  test.each(['download', 'upload', 'cancel'])('Hub %s rejects an unsuccessful service response', async (mode) => {
+    const hook = setup();
+    const request = hook.current.controlHfServer(mode, 'owner/name', 'model', '/models');
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const { id } = ros.callOnConnection.mock.calls[0][0];
+    ros.emit(id, { result: true, values: { success: false, message: 'Worker busy' } });
+    await expect(request).rejects.toThrow('Worker busy');
+    expect(store.getState().editDataset.hfTransfer.status).toBe('Idle');
+  });
+
+  test.each(['download', 'upload'])('Hub %s is busy between acceptance and the first topic update', async (mode) => {
+    const hook = setup();
+    const request = hook.current.controlHfServer(mode, 'owner/name', 'model', '/models');
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const { id } = ros.callOnConnection.mock.calls[0][0];
+    ros.emit(id, { result: true, values: { success: true, job_id: 'accepted' } });
+    await request;
+    expect(store.getState().editDataset.hfTransfer).toMatchObject({
+      job_id: 'accepted', operation: mode, status: mode === 'download' ? 'Downloading' : 'Uploading',
+      repo_type: 'model', repo_id: 'owner/name', local_path: '/models',
+    });
+  });
+
+  test.each(['active', 'previous'])('Hub cancel response only clears the matching job: %s', async (jobId) => {
+    const hook = setup();
+    store.dispatch(receiveHFTransfer({ status: 'Downloading', job_id: 'active' }));
+    const request = hook.current.controlHfServer('cancel', 'owner/name', 'model');
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const { id } = ros.callOnConnection.mock.calls[0][0];
+    ros.emit(id, { result: true, values: { success: true, job_id: jobId } });
+    await request;
+    const transfer = store.getState().editDataset.hfTransfer;
+    expect(transfer.job_id).toBe('active');
+    expect(transfer.status).toBe(jobId === 'active' ? 'Idle' : 'Downloading');
+  });
+
+  test.each(['Success', 'Failed'])('Hub delayed acceptance cannot reopen a job after %s', async (status) => {
+    const hook = setup();
+    const request = hook.current.controlHfServer('download', 'owner/name', 'model', '/models');
+    await waitFor(() => expect(ros.callOnConnection).toHaveBeenCalled());
+    const { id } = ros.callOnConnection.mock.calls[0][0];
+    store.dispatch(receiveHFTransfer({ status, job_id: 'fast' }));
+    ros.emit(id, { result: true, values: { success: true, job_id: 'fast' } });
+    await request;
+    expect(store.getState().editDataset.hfTransfer.status).toBe(status);
+  });
 
   test.each(['record', 'inference'])('explicit %s context binds autosync, but Prepare always uses Record', async (taskContext) => {
     const hook = setup(taskContext);

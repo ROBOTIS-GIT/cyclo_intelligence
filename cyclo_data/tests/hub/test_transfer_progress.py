@@ -20,6 +20,7 @@ def test_cached_and_parallel_files_do_not_change_the_denominator(tmp_path, repo_
     plan.assert_called_once_with(repo_id='a/b', repo_type=repo_type, local_dir=tmp_path,
                                  endpoint='https://mirror', token='key', dry_run=True)
     assert tracker.revision == 'rev'
+    assert updates.get_nowait() == {'message': 'Checking files and local cache...'}
     with patch('time.monotonic', side_effect=[0, 0.1, 2, 13]):
         tracker.publish()
         assert updates.get_nowait()['eta_seconds'] == -1
@@ -50,8 +51,11 @@ def test_legacy_units_and_rounding(value, expected):
 
 
 def test_unsupported_dry_run_preserves_cli_download(tmp_path):
+    updates = Queue()
     with patch('huggingface_hub.snapshot_download', create=True, side_effect=TypeError):
-        assert TransferProgress.for_download('a/b', 'dataset', tmp_path, None, None, Queue()) is None
+        assert TransferProgress.for_download('a/b', 'dataset', tmp_path, None, None, updates) is None
+    assert updates.get_nowait() == {'message': 'Checking files and local cache...'}
+    assert updates.get_nowait() == {'message': 'Downloading (total size unavailable)'}
 
 
 def test_full_queue_is_non_blocking():

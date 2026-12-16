@@ -30,6 +30,7 @@ class TransferProgress:
 
     @classmethod
     def for_download(cls, repo_id, repo_type, save_dir, endpoint, token, progress_queue):
+        cls._enqueue(progress_queue, {'message': 'Checking files and local cache...'})
         try:
             from huggingface_hub import snapshot_download
 
@@ -45,7 +46,15 @@ class TransferProgress:
             # Older clients and some custom endpoints lack dry-run support.
             logging.getLogger(__name__).warning(
                 'Snapshot size unavailable (%s), continuing with hf download', type(exc).__name__)
+        cls._enqueue(progress_queue, {'message': 'Downloading (total size unavailable)'})
         return None
+
+    @staticmethod
+    def _enqueue(progress_queue, update):
+        try:
+            progress_queue.put_nowait(update)
+        except (queue.Full, ValueError, OSError):
+            pass
 
     @classmethod
     def for_upload(cls, local_dir, progress_queue):
@@ -106,18 +115,15 @@ class TransferProgress:
         enough_data = delta >= min(10**6, self.total / 100)
         speed = delta / elapsed if elapsed >= 1 and enough_data else 0.0
         remaining = self.total - self.completed
-        try:
-            self.progress_queue.put_nowait({
-                **(counts or {}),
-                'transferred_bytes': self.completed,
-                'total_bytes': self.total,
-                # Hub units are rounded. Only a successful result means 100%.
-                'percentage': min(99.9, self.completed * 100 / self.total),
-                'bytes_per_second': speed,
-                'eta_seconds': math.ceil(remaining / speed) if speed and remaining else -1,
-            })
-        except (queue.Full, ValueError, OSError):
-            pass
+        self._enqueue(self.progress_queue, {
+            **(counts or {}),
+            'transferred_bytes': self.completed,
+            'total_bytes': self.total,
+            # Hub units are rounded. Only a successful result means 100%.
+            'percentage': min(99.9, self.completed * 100 / self.total),
+            'bytes_per_second': speed,
+            'eta_seconds': math.ceil(remaining / speed) if speed and remaining else -1,
+        })
 
 
 class UploadProgressStream:

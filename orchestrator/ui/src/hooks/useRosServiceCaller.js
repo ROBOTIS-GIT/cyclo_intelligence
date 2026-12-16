@@ -23,6 +23,7 @@ import TrainingCommand from '../constants/trainingCommand';
 import EditDatasetCommand from '../constants/commands';
 import rosConnectionManager from '../utils/rosConnectionManager';
 import { DEFAULT_PATHS } from '../constants/paths';
+import { acceptHFTransfer, receiveHFTransfer } from '../features/editDataset/editDatasetSlice';
 import {
   selectInferenceTaskInfo,
   selectRecordTaskInfo,
@@ -975,14 +976,33 @@ export function useRosServiceCaller(taskContext) {
           'interfaces/srv/HfOperation',
           request
         );
-        console.log('controlHfServer service response:', result);
+        // rosbridge can transport a valid response to a rejected operation.
+        if (!result?.success) {
+          throw new Error(result?.message || 'Hugging Face operation rejected');
+        }
+        if (operation === HF_OP.CANCEL) {
+          // The cancellation response may arrive before the final topic snapshot.
+          if (result.job_id && store.getState().editDataset.hfTransfer.job_id === result.job_id) {
+            store.dispatch(receiveHFTransfer({
+              job_id: result.job_id, operation: 'stop', status: 'Idle',
+            }));
+          }
+        } else if (result.job_id) {
+          store.dispatch(acceptHFTransfer({
+            job_id: result.job_id,
+            operation: operation === HF_OP.UPLOAD ? 'upload' : 'download',
+            repo_type: repo_type === HF_REPO.MODEL ? 'model' : 'dataset',
+            repo_id: repoId,
+            local_path: request.local_dir,
+          }));
+        }
         return result;
       } catch (error) {
         console.error('Failed to call HF operation:', error);
         throw new Error(`${error.message || error}`);
       }
     },
-    [callService]
+    [callService, store]
   );
 
   const getTrainingInfo = useCallback(

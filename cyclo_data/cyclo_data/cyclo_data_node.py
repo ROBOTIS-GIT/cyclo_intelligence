@@ -45,7 +45,8 @@ class CycloDataNode(Node):
         # Callback groups:
         #   state  — recording command dispatch (mutually exclusive; owns
         #            the session state machine that Part C migrates).
-        #   io     — conversion / HF / edit (reentrant; long-running I/O
+        #   hub    — its own exclusive group for one transfer at a time.
+        #   io     — conversion / edit (reentrant; long-running I/O
         #            jobs that must not block each other).
         self.state_callback_group = MutuallyExclusiveCallbackGroup()
         self.io_callback_group = ReentrantCallbackGroup()

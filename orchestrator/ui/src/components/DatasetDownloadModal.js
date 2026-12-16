@@ -16,7 +16,7 @@
 
 import React, { useState, useEffect } from 'react';
 import clsx from 'clsx';
-import { useSelector } from 'react-redux';
+import useHubDownload from '../hooks/useHubDownload';
 import toast from 'react-hot-toast';
 import {
   MdOutlineFileDownload,
@@ -28,8 +28,8 @@ import {
 } from 'react-icons/md';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 import TokenInputPopup from './TokenInputPopup';
-import TransferProgress from './TransferProgress';
-import HFStatus from '../constants/HFStatus';
+import TransferProgress, { DownloadStatusText } from './TransferProgress';
+import { DEFAULT_PATHS } from '../constants/paths';
 
 const HUGGINGFACE_ENDPOINT = 'https://huggingface.co';
 
@@ -99,7 +99,7 @@ const validateHfRepoId = (repoId) => {
 };
 
 // Dataset save path
-const DATASET_SAVE_PATH = '/root/.cache/huggingface/lerobot';
+const DATASET_SAVE_PATH = DEFAULT_PATHS.DATASET_PATH.replace(/\/+$/, '');
 
 // Style Classes
 const STYLES = {
@@ -120,15 +120,12 @@ const STYLES = {
 };
 
 const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
-  const hfStatus = useSelector((state) => state.editDataset.hfStatus);
-
   const { controlHfServer, registerHFUser } = useRosServiceCaller();
 
   // Local states
   const [repoId, setRepoId] = useState('');
-  const [downloadPending, setDownloadPending] = useState(false);
-  const isDownloading = downloadPending || hfStatus === HFStatus.DOWNLOADING;
-  const [finalStatus, setFinalStatus] = useState(null);
+  const download = useHubDownload(controlHfServer, repoId.trim(), 'dataset', DATASET_SAVE_PATH);
+  const { isDownloading } = download;
   const [showTokenSection, setShowTokenSection] = useState(false);
   const [showTokenPopup, setShowTokenPopup] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -138,11 +135,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
   const [repoValidation, setRepoValidation] = useState({ isValid: false, message: '' });
 
   // Computed values
-  const isHfStatusReady =
-    hfStatus === HFStatus.IDLE || hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED;
-
-  const downloadButtonEnabled =
-    !isDownloading && repoId?.trim() && repoValidation.isValid && isHfStatusReady;
+  const downloadButtonEnabled = download.canDownload && repoId.trim() && repoValidation.isValid;
 
   const canCloseModal = !isDownloading;
 
@@ -184,79 +177,16 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
     setRepoValidation(validation);
   };
 
-  // Download operation
-  const handleDownloadDataset = async () => {
-    if (!repoId || repoId.trim() === '') {
-      toast.error('Please enter a Repository ID');
-      return;
-    }
-
-    // Additional validation check
-    const validation = validateHfRepoId(repoId.trim());
-    if (!validation.isValid) {
-      toast.error(`Invalid repository ID: ${validation.message}`);
-      return;
-    }
-
-    setDownloadPending(true);
-    try {
-      const trimmedRepoId = repoId.trim();
-      // Use 'dataset' as repo_type for dataset download
-      const result = await controlHfServer('download', trimmedRepoId, 'dataset');
-      console.log('Download dataset result:', result);
-
-      toast.success(`Dataset download started for ${trimmedRepoId}!`);
-
-      // Call the completion callback if provided with the full path
-      if (onDownloadComplete) {
-        const downloadedPath = `${DATASET_SAVE_PATH}/${trimmedRepoId}`;
-        onDownloadComplete(downloadedPath);
-      }
-    } catch (error) {
-      console.error('Error downloading dataset:', error);
-      toast.error(`Failed to download dataset: ${error.message}`);
-    } finally {
-      setDownloadPending(false);
-    }
-  };
-
-  const handleCancelDownload = async () => {
-    try {
-      const result = await controlHfServer('cancel', repoId, 'dataset');
-      console.log('Cancel download result:', result);
-      toast.success(`Cancelling download...`);
-    } catch (error) {
-      console.error('Error canceling download:', error);
-      toast.error(`Failed to cancel download: ${error.message}`);
-    }
-  };
-
-  // Handle finish button click
   const handleFinish = () => {
-    if (onDownloadComplete && finalStatus === HFStatus.SUCCESS) {
-      const trimmedRepoId = repoId.trim();
-      const downloadedPath = `${DATASET_SAVE_PATH}/${trimmedRepoId}`;
-      onDownloadComplete(downloadedPath);
-    }
+    if (download.completed) onDownloadComplete?.(`${DATASET_SAVE_PATH}/${repoId.trim()}`);
     onClose();
   };
-
-  // Track HF status updates
-  useEffect(() => {
-    if (hfStatus === HFStatus.DOWNLOADING) {
-      setFinalStatus(null);
-    } else if (hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED) {
-      setFinalStatus(hfStatus);
-    }
-  }, [hfStatus]);
 
   // Reset form when modal closes
   useEffect(() => {
     if (!isOpen) {
       setRepoId('');
       setRepoValidation({ isValid: false, message: '' });
-      setDownloadPending(false);
-      setFinalStatus(null);
       setShowTokenSection(false);
     }
   }, [isOpen]);
@@ -357,7 +287,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                           'bg-gray-300 text-gray-500 cursor-not-allowed': !downloadButtonEnabled,
                         }
                       )}
-                      onClick={handleDownloadDataset}
+                      onClick={download.start}
                       disabled={!downloadButtonEnabled}
                     >
                       <MdOutlineFileDownload className="w-5 h-5" />
@@ -371,7 +301,8 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                           STYLES.cancelButton,
                           'bg-red-500 text-white hover:bg-red-600'
                         )}
-                        onClick={handleCancelDownload}
+                        disabled={!download.canCancel}
+                        onClick={download.cancel}
                       >
                         Cancel
                       </button>
@@ -381,7 +312,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
                     {isDownloading && (
                       <div className="flex items-center gap-2">
                         <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-green-600"></div>
-                        <span className="text-sm text-gray-500">Downloading...</span>
+                        <span className="text-sm text-gray-500"><DownloadStatusText repoId={repoId.trim()} /></span>
                       </div>
                     )}
                   </div>
@@ -450,7 +381,7 @@ const DatasetDownloadModal = ({ isOpen, onClose, onDownloadComplete }) => {
 
             {/* Modal Footer */}
             <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-200">
-              {finalStatus === HFStatus.SUCCESS && (
+              {download.completed && (
                 <button
                   onClick={handleFinish}
                   className="px-4 py-2 text-sm font-medium rounded-md transition-colors bg-green-500 text-white hover:bg-green-600"

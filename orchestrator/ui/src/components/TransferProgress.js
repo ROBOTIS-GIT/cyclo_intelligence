@@ -1,4 +1,12 @@
 import { useSelector } from 'react-redux';
+import HFStatus from '../constants/HFStatus';
+
+export function DownloadStatusText({ repoId }) {
+  return useSelector(({ editDataset: { hfTransfer } }) => {
+    if (hfTransfer.status !== HFStatus.DOWNLOADING) return 'Starting download...';
+    return ((!repoId || repoId === hfTransfer.repo_id) && hfTransfer.message) || 'Downloading...';
+  });
+}
 
 const formatEta = (seconds) => {
   if (!Number.isFinite(seconds) || seconds < 0) return 'Calculating…';
@@ -9,17 +17,16 @@ const formatEta = (seconds) => {
 };
 
 export default function TransferProgress({ operation, repoType, repoId }) {
-  const progress = useSelector((state) => state.editDataset.transferProgress);
-  const upload = useSelector((state) => state.editDataset.uploadStatus);
+  const progress = useSelector((state) => state.editDataset.hfTransfer);
   const uploading = operation === 'upload';
-  const matches = progress?.operation === operation &&
-    (!repoType || progress.repo_type === repoType) && (!repoId || progress.repo_id === repoId);
-  const details = matches ? progress : null;
+  if (progress.status !== (uploading ? HFStatus.UPLOADING : HFStatus.DOWNLOADING) ||
+      progress.operation !== operation || (repoType && progress.repo_type !== repoType) ||
+      (repoId && progress.repo_id !== repoId)) return null;
   // Keep the file-based display for servers that only publish HFOperationStatus.
-  if (!details && (!uploading || !upload.total)) return null;
+  const { transferred_bytes, total_bytes, bytes_per_second, eta_seconds } = progress;
+  if (!total_bytes && (!uploading || !progress.progress_total)) return null;
 
-  const { transferred_bytes, total_bytes, bytes_per_second, eta_seconds } = details || {};
-  const percentage = details?.percentage ?? Number(upload.percentage);
+  const percentage = progress.progress_percentage;
   const unit = total_bytes < 1e9 ? 'MB' : 'GB';
   const size = (bytes) => (bytes / (unit === 'GB' ? 1e9 : 1e6)).toFixed(2);
 
@@ -39,7 +46,7 @@ export default function TransferProgress({ operation, repoType, repoId }) {
         </div>
         <span className="font-semibold text-blue-600">{percentage.toFixed(1)}%</span>
       </div>
-      {details ? (
+      {total_bytes ? (
         <div className="flex flex-wrap gap-x-4 gap-y-1">
           <span className="mr-auto">
             {uploading && '≈ '}{size(transferred_bytes)} / {size(total_bytes)} {unit}
@@ -48,7 +55,7 @@ export default function TransferProgress({ operation, repoType, repoId }) {
           <span>ETA {formatEta(eta_seconds)}</span>
         </div>
       ) : (
-        <span>{upload.current}/{upload.total}</span>
+        <span>{progress.progress_current}/{progress.progress_total}</span>
       )}
     </div>
   );

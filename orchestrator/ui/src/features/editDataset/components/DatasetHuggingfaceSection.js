@@ -16,7 +16,7 @@
 
 import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import clsx from 'clsx';
-import { useSelector, useDispatch } from 'react-redux';
+import { shallowEqual, useSelector, useDispatch } from 'react-redux';
 import toast from 'react-hot-toast';
 import { MdFolderOpen, MdOutlineFileUpload, MdOutlineFileDownload } from 'react-icons/md';
 import { SiHuggingface } from 'react-icons/si';
@@ -32,7 +32,7 @@ import useWorkspaceMount from '../../../hooks/useWorkspaceMount';
 import FileBrowserModal from '../../../components/FileBrowserModal';
 import TokenInputPopup from '../../../components/TokenInputPopup';
 import SectionSelector from './SectionSelector';
-import TransferProgress from '../../../components/TransferProgress';
+import TransferProgress, { DownloadStatusText } from '../../../components/TransferProgress';
 import { DEFAULT_PATHS, HF_ENDPOINT_PRESETS } from '../../../constants/paths';
 import HFStatus from '../../../constants/HFStatus';
 import { mapWorkspacePathToHost } from '../../../utils/workspacePath';
@@ -167,7 +167,16 @@ const HuggingfaceSection = () => {
   const userId = useSelector((state) => state.editDataset.hfUserId);
   const hfRepoIdUpload = useSelector((state) => state.editDataset.hfRepoIdUpload);
   const hfRepoIdDownload = useSelector((state) => state.editDataset.hfRepoIdDownload);
-  const hfStatus = useSelector((state) => state.editDataset.hfStatus);
+  // Progress updates should only re-render the progress display.
+  const { hfStatus, repoType, localPath, activeRepoId } = useSelector(
+    ({ editDataset: { hfTransfer: transfer } }) => ({
+      hfStatus: transfer.status,
+      repoType: transfer.repo_type,
+      localPath: transfer.local_path,
+      activeRepoId: transfer.repo_id,
+    }),
+    shallowEqual
+  );
   const hfActiveEndpoint = useSelector((state) => state.editDataset.hfActiveEndpoint);
   const hfEndpoints = useSelector((state) => state.editDataset.hfEndpoints);
 
@@ -197,21 +206,28 @@ const HuggingfaceSection = () => {
   const [hfLocalDirDownload, setHfLocalDirDownload] = useState(() =>
     getDefaultDownloadPath('dataset')
   );
-  // When the user toggles type, swap the destination to that type's
-  // canonical default when the current value belongs to one of our managed
-  // workspace roots. Custom values outside those roots stay put.
-  useEffect(() => {
-    setHfLocalDirDownload((currentDir) =>
-      !currentDir || isManagedDownloadPath(currentDir)
-        ? getDefaultDownloadPath(downloadType, downloadModelBackend)
-        : currentDir
-    );
-  }, [downloadType, downloadModelBackend]);
+  // Only user-initiated switches should reset managed paths. A status
+  // snapshot can contain a subdirectory, not just the backend's root.
+  const changeDownloadTarget = (type, backend) => {
+    setDownloadType(type);
+    setDownloadModelBackend(backend);
+    if (!hfLocalDirDownload || isManagedDownloadPath(hfLocalDirDownload)) {
+      setHfLocalDirDownload(getDefaultDownloadPath(type, backend));
+    }
+  };
+  const changeUploadSource = (type, backend) => {
+    setUploadType(type);
+    setUploadModelBackend(backend);
+    if (!hfLocalDirUpload || isManagedDownloadPath(hfLocalDirUpload)) {
+      setHfLocalDirUpload(getDefaultUploadPath(type, backend));
+    }
+  };
 
   const [showHfDownloadDirBrowserModal, setShowHfDownloadDirBrowserModal] = useState(false);
   const [uploadPending, setUploadPending] = useState(false);
   const isUploading = uploadPending || hfStatus === HFStatus.UPLOADING;
   const [downloadPending, setDownloadPending] = useState(false);
+  const [cancelPending, setCancelPending] = useState(false);
   const isDownloading = downloadPending || hfStatus === HFStatus.DOWNLOADING;
   const [showHfLocalDirBrowserModal, setShowHfLocalDirBrowserModal] = useState(false);
   const [userIdList, setUserIdList] = useState([]);
@@ -226,7 +242,7 @@ const HuggingfaceSection = () => {
   });
 
   // Computed values
-  const isProcessing = isUploading || isDownloading;
+  const isProcessing = isUploading || isDownloading || cancelPending;
 
   // Section availability
   const canChangeSection = !isProcessing;
@@ -235,25 +251,16 @@ const HuggingfaceSection = () => {
     hfStatus === HFStatus.IDLE || hfStatus === HFStatus.SUCCESS || hfStatus === HFStatus.FAILED;
 
   const uploadButtonEnabled =
-    !isUploading &&
-    !isDownloading &&
+    !isProcessing &&
     hfRepoIdUpload?.trim() &&
     hfLocalDirUpload?.trim() &&
     uploadRepoValidation.isValid &&
     userId?.trim() &&
     isHfStatusReady;
 
-  useEffect(() => {
-    setHfLocalDirUpload((currentDir) =>
-      !currentDir || isManagedDownloadPath(currentDir)
-        ? getDefaultUploadPath(uploadType, uploadModelBackend)
-        : currentDir
-    );
-  }, [uploadType, uploadModelBackend]);
-
   const downloadButtonEnabled =
-    !isUploading &&
-    !isDownloading &&
+    !isProcessing &&
+    hfLocalDirDownload?.trim() &&
     hfRepoIdDownload?.trim() &&
     downloadRepoValidation.isValid &&
     userId?.trim() &&
@@ -470,10 +477,8 @@ const HuggingfaceSection = () => {
 
   const uploadContainerPath = joinRepoPath(hfLocalDirUpload, '');
   const uploadHostPath = mapWorkspacePathToHost(uploadContainerPath, workspaceMount);
-  const downloadLandingPath = joinRepoPath(
-    hfLocalDirDownload,
-    resolveFullRepoId(hfRepoIdDownload) || '<repo-id>'
-  );
+  const downloadRepoId = (hfStatus === HFStatus.DOWNLOADING && activeRepoId) || resolveFullRepoId(hfRepoIdDownload);
+  const downloadLandingPath = joinRepoPath(hfLocalDirDownload, downloadRepoId || '<repo-id>');
   const downloadHostLandingPath = mapWorkspacePathToHost(downloadLandingPath, workspaceMount);
 
   // Validate just the repo name portion (after the slash) since `validateHfRepoName`
@@ -542,14 +547,13 @@ const HuggingfaceSection = () => {
           return;
         }
         const localDir = hfLocalDirUpload.trim();
-        const result = await controlHfServer(
+        await controlHfServer(
           'upload',
           repoId,
           uploadType,
           localDir,
           hfActiveEndpoint
         );
-        console.log(`Upload ${uploadType} result:`, result);
         toast.success(`Upload started! (${repoId})`);
       } catch (error) {
         console.error(`Error uploading ${uploadType}:`, error);
@@ -583,15 +587,13 @@ const HuggingfaceSection = () => {
           setDownloadPending(false);
           return;
         }
-        const result = await controlHfServer(
+        await controlHfServer(
           'download',
           repoId,
           downloadType,
           (hfLocalDirDownload || '').trim(),
           hfActiveEndpoint
         );
-        console.log(`Download ${downloadType} result:`, result);
-
         toast.success(`Download started!\n(${repoId})`);
       } catch (error) {
         console.error(`Error downloading ${downloadType}:`, error);
@@ -601,21 +603,14 @@ const HuggingfaceSection = () => {
       }
     },
     cancelOperation: async () => {
+      setCancelPending(true);
       try {
-        // Cancel applies to whichever transfer is in progress; the type is
-        // unused server-side for cancellations but we still pass a sane value.
-        const result = await controlHfServer(
-          'cancel',
-          hfRepoIdDownload,
-          'model',
-          '',
-          hfActiveEndpoint
-        );
-        console.log('Cancel download result:', result);
-        toast.success(`Cancelling... (${hfRepoIdDownload})`);
+        await controlHfServer('cancel', activeRepoId, repoType, '', hfActiveEndpoint);
+        toast.success(`Cancelled (${activeRepoId})`);
       } catch (error) {
-        console.error('Error canceling download:', error);
-        toast.error(`Failed to cancel download: ${error.message}`);
+        toast.error(`Failed to cancel transfer: ${error.message}`);
+      } finally {
+        setCancelPending(false);
       }
     },
   };
@@ -666,12 +661,21 @@ const HuggingfaceSection = () => {
 
   // track hf status update
   useEffect(() => {
+    const backend = DOWNLOAD_MODEL_BACKENDS.find(({ path }) =>
+      localPath === path || localPath?.startsWith(`${path}/`)
+    );
     if (hfStatus === HFStatus.UPLOADING) {
       setActiveSection(SECTION_NAME.UPLOAD);
+      if (repoType) setUploadType(repoType);
+      if (localPath) setHfLocalDirUpload(localPath);
+      if (repoType === 'model' && backend) setUploadModelBackend(backend.value);
     } else if (hfStatus === HFStatus.DOWNLOADING) {
       setActiveSection(SECTION_NAME.DOWNLOAD);
+      if (repoType) setDownloadType(repoType);
+      if (localPath) setHfLocalDirDownload(localPath);
+      if (repoType === 'model' && backend) setDownloadModelBackend(backend.value);
     }
-  }, [hfStatus]);
+  }, [hfStatus, repoType, localPath]);
 
   return (
     <div className="w-full flex flex-col items-start justify-start bg-gray-100 p-10 gap-4 rounded-xl">
@@ -844,7 +848,7 @@ const HuggingfaceSection = () => {
                         type="button"
                         role="radio"
                         aria-checked={uploadType === t}
-                        onClick={() => setUploadType(t)}
+                        onClick={() => changeUploadSource(t, uploadModelBackend)}
                         disabled={isUploading}
                         className={clsx(
                           'px-3 py-0.5 text-xs font-medium rounded transition-colors',
@@ -882,7 +886,7 @@ const HuggingfaceSection = () => {
                           type="button"
                           role="radio"
                           aria-checked={uploadModelBackend === option.value}
-                          onClick={() => setUploadModelBackend(option.value)}
+                          onClick={() => changeUploadSource(uploadType, option.value)}
                           disabled={isUploading}
                           className={clsx(
                             'px-3 py-1 text-xs font-medium rounded transition-colors',
@@ -912,19 +916,19 @@ const HuggingfaceSection = () => {
                   <div className="w-full flex flex-row items-center justify-start gap-2">
                     <FolderBrowseButton
                       onClick={() => setShowHfLocalDirBrowserModal(true)}
-                      disabled={isDownloading}
+                      disabled={isProcessing}
                       ariaLabel="Browse files for local directory"
                     />
                     <input
                       className={clsx(STYLES.textInput, 'flex-1', {
-                        'bg-gray-100 cursor-not-allowed': isDownloading,
-                        'bg-white': !isDownloading,
+                        'bg-gray-100 cursor-not-allowed': isProcessing,
+                        'bg-white': !isProcessing,
                       })}
                       type="text"
                       placeholder="Enter local directory path or browse"
                       value={hfLocalDirUpload || ''}
                       onChange={(e) => setHfLocalDirUpload(e.target.value)}
-                      disabled={isDownloading}
+                      disabled={isProcessing}
                     />
                   </div>
                   {uploadHostPath && (
@@ -1018,7 +1022,7 @@ const HuggingfaceSection = () => {
                       'bg-gray-300 text-gray-500 cursor-not-allowed': !isUploading,
                     })}
                     onClick={operations.cancelOperation}
-                    disabled={!isUploading}
+                    disabled={hfStatus !== HFStatus.UPLOADING || cancelPending}
                   >
                     Cancel
                   </button>
@@ -1056,7 +1060,7 @@ const HuggingfaceSection = () => {
                         type="button"
                         role="radio"
                         aria-checked={downloadType === t}
-                        onClick={() => setDownloadType(t)}
+                        onClick={() => changeDownloadTarget(t, downloadModelBackend)}
                         disabled={isDownloading}
                         className={clsx(
                           'px-3 py-0.5 text-xs font-medium rounded transition-colors',
@@ -1094,7 +1098,7 @@ const HuggingfaceSection = () => {
                           type="button"
                           role="radio"
                           aria-checked={downloadModelBackend === option.value}
-                          onClick={() => setDownloadModelBackend(option.value)}
+                          onClick={() => changeDownloadTarget(downloadType, option.value)}
                           disabled={isDownloading}
                           className={clsx(
                             'px-3 py-1 text-xs font-medium rounded transition-colors',
@@ -1111,7 +1115,7 @@ const HuggingfaceSection = () => {
                     <div className="text-xs text-gray-500">
                       Downloaded models are saved under{' '}
                       <span className="font-mono text-blue-700">
-                        {getDefaultDownloadPath('model', downloadModelBackend)}
+                        {hfLocalDirDownload}
                       </span>
                       .
                     </div>
@@ -1120,7 +1124,7 @@ const HuggingfaceSection = () => {
                   <div className="text-xs text-gray-500">
                     Downloaded datasets are saved under{' '}
                     <span className="font-mono text-blue-700">
-                      {getDefaultDownloadPath('dataset')}
+                      {hfLocalDirDownload}
                     </span>
                     .
                   </div>
@@ -1160,7 +1164,7 @@ const HuggingfaceSection = () => {
                       <div className="text-gray-500">
                         Full repository path:{' '}
                         <span className="font-mono text-blue-600">
-                          {resolveFullRepoId(hfRepoIdDownload) || '—'}
+                          {downloadRepoId || '—'}
                         </span>
                         {!hfRepoIdDownload?.includes('/') && (
                           <span className="text-gray-400">
@@ -1245,7 +1249,7 @@ const HuggingfaceSection = () => {
                       'bg-gray-300 text-gray-500 cursor-not-allowed': !isDownloading,
                     })}
                     onClick={operations.cancelOperation}
-                    disabled={!isDownloading}
+                    disabled={hfStatus !== HFStatus.DOWNLOADING || cancelPending}
                   >
                     Cancel
                   </button>
@@ -1253,7 +1257,7 @@ const HuggingfaceSection = () => {
                   {/* Status */}
                   <div className="flex flex-row items-center justify-start gap-2">
                     <span className="text-sm text-gray-500">
-                      {isDownloading && '⏳ Downloading...'}
+                      {isDownloading && <DownloadStatusText />}
                       {!isDownloading && hfStatus}
                     </span>
                     {isDownloading && (

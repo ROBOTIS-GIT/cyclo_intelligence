@@ -45,13 +45,8 @@ import {
   setCurrentLoss,
 } from '../features/training/trainingSlice';
 import {
-  setHFStatus,
-  setDownloadStatus,
-  setTransferProgress,
-  setHFUserId,
-  setHFRepoIdUpload,
-  setHFRepoIdDownload,
-  setUploadStatus,
+  receiveHFTransfer,
+  resetHFTransfer,
   setConversionStatus,
 } from '../features/editDataset/editDatasetSlice';
 import HFStatus from '../constants/HFStatus';
@@ -187,6 +182,7 @@ export function useRosTopicSubscription() {
     unsubscribeFromTopic(trainingStatusTopicRef, 'Training status');
     unsubscribeFromTopic(hfStatusTopicRef, 'HF status');
     unsubscribeFromTopic(hfProgressTopicRef, 'HF transfer progress');
+    dispatch(resetHFTransfer());
     unsubscribeFromTopic(actionEventTopicRef, 'Action event');
     unsubscribeFromTopic(recordingMonitorTopicRef, 'Recording monitor');
     unsubscribeFromTopic(joystickModeTopicRef, 'Joystick mode');
@@ -668,71 +664,24 @@ export function useRosTopicSubscription() {
         messageType: 'interfaces/msg/HFOperationStatus',
       });
 
-      hfStatusTopicRef.current.subscribe((msg) => {
-        console.log('Received HF status:', msg);
-
-        const status = msg.status;
-        const operation = msg.operation;
-        const repoId = msg.repo_id;
-        // const localPath = msg.local_path;
-        const message = msg.message;
-        const progressCurrent = msg.progress_current;
-        const progressTotal = msg.progress_total;
-        const progressPercentage = msg.progress_percentage;
-
-        if (status === 'Failed') {
-          toast.error(message);
-        } else if (status === 'Success') {
-          toast.success(message);
-        }
-
-        console.log('status:', status);
-
-        // Check the current status from the store
-        const currentStatus = store.getState().editDataset.hfStatus;
-
-        if (
-          (currentStatus === HFStatus.SUCCESS || currentStatus === HFStatus.FAILED) &&
-          status === HFStatus.IDLE
-        ) {
-          console.log('Maintaining SUCCESS status, skipping IDLE update');
-          // Skip updating the status
-        } else {
-          console.log('Updating HF status to:', status);
-          dispatch(setHFStatus(status));
-        }
-
-        if (operation === 'upload') {
-          dispatch(
-            setUploadStatus({
-              repoId,
-              current: progressCurrent,
-              total: progressTotal,
-              percentage: progressPercentage.toFixed(2),
-            })
-          );
-        } else if (operation === 'download') {
-          dispatch(
-            setDownloadStatus({
-              repoId,
-              current: progressCurrent,
-              total: progressTotal,
-              percentage: progressPercentage.toFixed(2),
-            })
-          );
-        }
-        const userId = repoId.split('/')[0];
-        const repoName = repoId.split('/')[1];
-
-        if (userId?.trim() && repoName?.trim()) {
-          dispatch(setHFUserId(userId));
-
-          if (operation === 'upload') {
-            dispatch(setHFRepoIdUpload(repoName));
-          } else if (operation === 'download') {
-            dispatch(setHFRepoIdDownload(repoName));
-          }
-        }
+      const subscription = hfStatusTopicRef.current;
+      const receive = (snapshot) => {
+        if (hfStatusTopicRef.current !== subscription) return;
+        const previous = store.getState().editDataset.hfTransfer;
+        dispatch(receiveHFTransfer(snapshot));
+        const current = store.getState().editDataset.hfTransfer;
+        if (current === previous) return;
+        // A new observer can receive the legacy copy of a terminal state first.
+        if (!previous.job_id && current.job_id && previous.status === current.status &&
+            previous.operation === current.operation && previous.repo_id === current.repo_id &&
+            previous.message === current.message) return;
+        if (current.status === HFStatus.FAILED) toast.error(current.message);
+        if (current.status === HFStatus.SUCCESS) toast.success(current.message);
+      };
+      // Older servers publish only the status topic. Never combine it with
+      // a different job's byte counts from a second ROS subscription.
+      subscription.subscribe((msg) => {
+        if (!store.getState().editDataset.hfTransfer.job_id) receive({ ...msg });
       });
 
       hfProgressTopicRef.current = new ROSLIB.Topic({
@@ -740,8 +689,8 @@ export function useRosTopicSubscription() {
         name: '/huggingface/transfer_progress',
         messageType: 'interfaces/msg/HFTransferProgress',
       });
-      hfProgressTopicRef.current.subscribe((msg) => {
-        dispatch(setTransferProgress({ ...msg }));
+      hfProgressTopicRef.current.subscribe(({ state, job_id, ...details }) => {
+        if (state && job_id) receive({ ...state, ...details, job_id });
       });
       console.log('HF status subscription established');
     } catch (error) {

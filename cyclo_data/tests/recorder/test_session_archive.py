@@ -844,16 +844,37 @@ def test_hf_worker_discards_late_progress_on_retry(monkeypatch, operation):
     worker.input_queue = Queue()
     worker.output_queue = Queue()
     worker.progress_queue = Queue()
-    request = {'mode': operation, 'repo_id': 'owner/model', 'repo_type': 'model'}
+    request = {'mode': operation, 'repo_id': 'owner/model', 'repo_type': 'model',
+               'local_dir': '/workspace/model/rldx/custom', 'token': 'do-not-publish'}
     assert worker.send_request(request)
-    old = _TaskProgressQueue(worker.progress_queue, worker.input_queue.get_nowait()['request_id'])
+    job_id = worker.input_queue.get_nowait()['request_id']
+    assert job_id and job_id == worker.job_id
+    old = _TaskProgressQueue(worker.progress_queue, job_id)
+    if operation == 'download':
+        old.put_nowait({'message': 'Checking files and local cache...'})
+        assert worker.check_task_status()['message'] == 'Checking files and local cache...'
     old.put_nowait({'percentage': 75.0, 'transferred_bytes': 75, 'total_bytes': 100})
-    assert worker.check_task_status()['progress']['percentage'] == 75
+    running = worker.check_task_status()
+    assert running['job_id'] == job_id
+    assert running['repo_type'] == 'model'
+    assert running['local_path'] == request['local_dir']
+    assert request['token'] not in str(running)
+    assert running['progress']['percentage'] == 75
+    assert not running['message']
     worker.output_queue.put_nowait(('success', 'done'))
-    assert worker.check_task_status()['progress']['percentage'] == 100
+    finished = worker.check_task_status()
+    assert finished['job_id'] == job_id
+    assert finished['progress']['percentage'] == 100
+    assert worker.check_task_status()['job_id'] == ''
     assert worker.send_request(request)
+    assert worker.job_id and worker.job_id != job_id
     old.put_nowait({'percentage': 90.0})
     assert worker.check_task_status()['progress']['percentage'] == 0
+    monkeypatch.setattr(worker, 'is_alive', lambda: False)
+    failed = worker.check_task_status()
+    assert failed['job_id'] == worker.job_id
+    assert failed['status'] == 'Failed'
+    assert failed['local_path'] == request['local_dir']
 
 
 @pytest.mark.parametrize('repo_type', ['model', 'dataset'])
@@ -876,6 +897,8 @@ def test_upload_api_and_progress(monkeypatch, tmp_path, repo_type, legacy):
     getattr(api, method).assert_called_once_with(
         repo_id='owner/test', repo_type=repo_type, folder_path=tmp_path, **extra)
     assert api.create_tag.called == (repo_type == 'dataset')
+
+
 def test_download_cli_initializes_terminal_size_when_tracking(tmp_path, monkeypatch):
     from subprocess import Popen
     from termios import tcgetwinsize

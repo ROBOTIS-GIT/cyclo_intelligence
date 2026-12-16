@@ -25,8 +25,7 @@ string endpoint
 string token
 ---
 bool success
-# Async job identifier. Progress is reported via the
-# HFOperationStatus topic (unchanged for backwards compat) and the
-# DataOperationStatus umbrella topic.
+# Accepted transfer's ID on /huggingface/transfer_progress.
+# CANCEL returns the cancelled transfer's ID; rejected requests return an empty ID.
 string job_id
 string message
