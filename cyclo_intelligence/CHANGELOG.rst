@@ -2,6 +2,12 @@
 Changelog for package cyclo_intelligence
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.1 (2026-12-16)
+------------------
+* Added a progress bar, transfer size, speed and estimated time remaining for Hugging Face model and dataset uploads and downloads.
+* Updated the core image to support Hub file locking on AMD64 and ARM64. Rebuild the core with its ROS interfaces and UI together.
+* Contributors: Seungwoo Lim, Taehyeong Kim
+
 1.6.0 (2026-12-15)
 ------------------
 * Unified recording and inference in the Record & Inference workspace. Manual recording remains independent of inference, including during teleoperation.
