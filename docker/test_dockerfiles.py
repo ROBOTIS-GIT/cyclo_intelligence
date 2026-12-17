@@ -509,7 +509,16 @@ def test_core_and_inference_workers_install_the_same_zenoh_wheel():
     url, digest = wheel.split("#sha256=")
     assert url.endswith("-py3-none-any.whl")
     assert len(bytes.fromhex(digest)) == 32
-    assert "eclipse-zenoh>=1.6.0,<1.7.0" in lines
+    # The Jazzy 0.2.13 vendor ships Zenoh C 1.10.1. Mismatched shared
+    # memory payloads can fail to deserialize after successful discovery.
+    transport = "eclipse-zenoh==1.10.1"
+    assert transport in lines
+    abot = REPO_ROOT / "cyclo_brain/policy/abot/requirements-inference.txt"
+    assert transport in abot.read_text().splitlines()
+    for arch in ("amd64", "arm64"):
+        core = (REPO_ROOT / f"docker/Dockerfile.{arch}").read_text()
+        for package in ("rmw-zenoh-cpp", "zenoh-cpp-vendor"):
+            assert f"ros-${{ROS_DISTRO}}-{package}=0.2.13-*" in core, arch
     assert "rosbags>=0.11.0" in lines
 
     images = [*REPO_ROOT.glob("docker/Dockerfile.*64"),

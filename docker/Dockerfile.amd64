@@ -48,7 +48,8 @@ RUN apt-get update && apt-get install -y \
     docker-compose-v2 \
     docker-buildx \
     python3-pip \
-    ros-${ROS_DISTRO}-rmw-zenoh-cpp \
+    "ros-${ROS_DISTRO}-rmw-zenoh-cpp=0.2.13-*" \
+    "ros-${ROS_DISTRO}-zenoh-cpp-vendor=0.2.13-*" \
     ros-${ROS_DISTRO}-rosbridge-server \
     ros-${ROS_DISTRO}-web-video-server \
     && rm -rf /var/lib/apt/lists/*

@@ -77,6 +77,17 @@ use `./docker/container.sh start --build` and `./docker/container.sh start-lerob
 (replace LeRobot with the selected worker). Do not pair the old 1.5.1 core image
 with a checkout that has no SDK submodule.
 
+For shared-memory camera streams, the core pins Jazzy `rmw_zenoh_cpp` and
+`zenoh_cpp_vendor` to 0.2.13. This vendor ships Zenoh C 1.10.1, matching
+`eclipse-zenoh==1.10.1` in the core and inference workers. Check the camera
+image too. Mixed versions can discover topics yet fail to deserialize images.
+Run the first command in both ROS images and the second in the Python worker.
+
+```bash
+grep '^#define ZENOH_C ' /opt/ros/jazzy/opt/zenoh_cpp_vendor/include/zenoh_configure.h
+python3 -c 'from importlib.metadata import version; print(version("eclipse-zenoh"))'
+```
+
 GR00T and RLDX simulation benchmarks are optional and are excluded from their
 inference images even if present locally. To work on an upstream benchmark,
 initialize only its subtree, for example:

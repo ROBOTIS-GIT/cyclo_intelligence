@@ -98,9 +98,6 @@ RUN if [ "$GPU_ARCH" = "blackwell" ]; then \
 COPY cyclo_brain/policy/lerobot/lerobot/ ./
 
 # Zenoh + Engine Python deps.
-# IMPORTANT: eclipse-zenoh version MUST match rmw_zenoh_cpp's bundled
-# zenoh-c version (1.6.x). Mismatched versions cause service call
-# failures despite discovery working.
 COPY cyclo_brain/sdk/requirements-zenoh.txt /opt/requirements-zenoh.txt
 RUN uv pip install -r /opt/requirements-zenoh.txt pyyaml \
     && mkdir -p /robot_client_sdk /orchestrator_config /policy_runtime /app

@@ -2,7 +2,7 @@
   "version": 1,
   "sha256": {
     "requirements.in": "fb535a88fb18303a78442facb33adf50af42bd73f1a20540cb0acb6f2df193f3",
-    "requirements.lock": "560a869ab6a158122bad9342f6d54ac41f74015f7ca1853a2c781af235fa785b",
-    "../requirements-inference.txt": "0656db9615bf6de4c1252a855e5d629062740485d86c24af877aedb9c03d5573"
+    "requirements.lock": "71f8554a5882f185e0e6e51e45eaa00fdc7ebb02f1f5d491d0276fb488987893",
+    "../requirements-inference.txt": "fcb4c346bda3d48f93bb5a1a223f64467f89ce54241877f9c27a6b89009bc37c"
   }
 }

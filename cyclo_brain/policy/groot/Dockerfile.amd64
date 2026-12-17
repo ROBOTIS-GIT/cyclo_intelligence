@@ -182,8 +182,6 @@ RUN if [ "$GPU_ARCH" = "blackwell" ]; then \
     fi
 
 # Zenoh + Engine worker Python dependencies.
-# IMPORTANT: eclipse-zenoh version MUST match rmw_zenoh_cpp's bundled zenoh-c version (1.6.x)
-# Mismatched versions (e.g., 1.7.x vs 1.6.x) cause service call failures despite discovery working
 COPY cyclo_brain/sdk/requirements-zenoh.txt /opt/requirements-zenoh.txt
 RUN pip install -r /opt/requirements-zenoh.txt pyyaml \
     && mkdir -p /robot_client_sdk /orchestrator_config \

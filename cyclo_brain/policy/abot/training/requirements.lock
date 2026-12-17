@@ -427,16 +427,16 @@ diffusers==0.35.1 \
     --hash=sha256:6f4dc0c9d309a4c4914a2179646f2bc801b5e395a43295fff3b5f9dbd3e28fd3 \
     --hash=sha256:fe29ff10200970c7c5934c6488c213e2a77a03dad5e6fa00bbd8e1d04234cb0e
     # via -r cyclo_brain/policy/abot/training/../requirements-inference.txt
-eclipse-zenoh==1.6.2 \
-    --hash=sha256:10cf678ed2578b954cf8d1863c897c9d4404d9bac1c9560dfdb9a300bb488e01 \
-    --hash=sha256:13d0b10c09fbd4233356a38b11cf008112acefda308a4dd4feb3c8e74c674065 \
-    --hash=sha256:29f081cf6ba5eee7c72606cab1e534e6e6a825c08899529c176d7a6fa1cff6c4 \
-    --hash=sha256:5db633632e3da9c63ae70e219f2a84dca3dcb08125fb9aef9f11602104790afb \
-    --hash=sha256:852b649a9d1c482edb690759311d5322fa10e5388ba6dec507d35151b48ceb35 \
-    --hash=sha256:b311c5e4626cc2faad367ef0edbb09079dafefc004531f135cafd22af48f362e \
-    --hash=sha256:c1c332334ec4bceb0856472146684cfb4230e55c0409cba6b369e34c87a5f5cb \
-    --hash=sha256:e7f9bf3849567631caa3bdeecf2edce66461b1ae511f28dfafea6089022d02e1 \
-    --hash=sha256:f59f75f0d733daf5059843037e63bb62dd5268809d041a150bcfd8f8d62b9b08
+eclipse-zenoh==1.10.1 \
+    --hash=sha256:1950fdc8de72e5a3847d845d57e72dedf35275725e42be46a26454cfabb54c8c \
+    --hash=sha256:44e368a6a509cf385d3657f48ed99f1d677ce9877e8893e15b9cf1b504dc9150 \
+    --hash=sha256:476bfca6f15f1c68e71037efbbf61b880719ea1a8eaadc6f9df978e144cf44d2 \
+    --hash=sha256:9e99d5801e0e12a10dbc5d976d227ec7a1ff73d86c20ff4315102b8237ac3ee8 \
+    --hash=sha256:ad269f1cb3e4a66a0130ea63a0b2bca214cbbe75181baa4fe12f27ddb5c42221 \
+    --hash=sha256:e601b9883746b742eb7210ec73348c9980a2e65cbd54b4a8017662de9aeb15cb \
+    --hash=sha256:eb73bce18afe43fdd799d2cf3f066c7ce353d2552ae2776badffe6144352e79f \
+    --hash=sha256:f2351b810dbda09f6dbe668ca965560bf8cee98075b28b8b71e88428f613ed35 \
+    --hash=sha256:faa4071aea57650594e8f4ea39147f791fbd6105cbd7afe15e96dc3589bd83db
     # via -r cyclo_brain/policy/abot/training/../requirements-inference.txt
 einops==0.8.1 \
     --hash=sha256:919387eb55330f5757c6bea9165c5ff5cfe63a642682ea788a6d472576d81737 \
