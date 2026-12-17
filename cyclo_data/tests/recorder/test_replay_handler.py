@@ -16,15 +16,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from types import SimpleNamespace
-import sys
-
-import pytest
-
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
+from _recorder_imports import isolated_imports
 
 
 class _Dummy:
@@ -32,16 +24,15 @@ class _Dummy:
         pass
 
 
-with pytest.MonkeyPatch.context() as _imports:
-    _imports.setitem(sys.modules, "geometry_msgs.msg", SimpleNamespace(Twist=_Dummy))
-    _imports.setitem(sys.modules, "nav_msgs.msg", SimpleNamespace(Odometry=_Dummy))
-    _imports.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(JointState=_Dummy))
-    _imports.setitem(sys.modules, "trajectory_msgs.msg", SimpleNamespace(JointTrajectory=_Dummy))
-    _imports.setitem(sys.modules, "rclpy.serialization", SimpleNamespace(
-        deserialize_message=lambda *args, **kwargs: None))
-    _imports.setitem(sys.modules, "rosbag2_py", SimpleNamespace(
-        SequentialReader=_Dummy, StorageOptions=_Dummy, ConverterOptions=_Dummy, StorageFilter=_Dummy))
-    from cyclo_data.recorder.replay_handler import ReplayDataHandler  # noqa: E402
+with isolated_imports() as (stub, load):
+    stub("geometry_msgs.msg", Twist=_Dummy)
+    stub("nav_msgs.msg", Odometry=_Dummy)
+    stub("sensor_msgs.msg", JointState=_Dummy)
+    stub("trajectory_msgs.msg", JointTrajectory=_Dummy)
+    stub("rclpy.serialization", deserialize_message=lambda *args, **kwargs: None)
+    stub("rosbag2_py", SequentialReader=_Dummy, StorageOptions=_Dummy,
+         ConverterOptions=_Dummy, StorageFilter=_Dummy)
+    ReplayDataHandler = load("cyclo_data.recorder.replay_handler").ReplayDataHandler
 
 
 def test_missing_bag_replay_response_keeps_3d_viewer_fields(tmp_path):

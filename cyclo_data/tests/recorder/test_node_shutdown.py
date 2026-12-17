@@ -14,8 +14,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
-def _signal_during_wait(signum):
+def _signal_during_wait(signum, inject_errors=False):
     calls = []
+    logged = []
+    repeated_failure = threading.Event()
+    spin_errors = []
     delivered = False
     main_thread = threading.current_thread()
     original_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -37,18 +40,36 @@ def _signal_during_wait(signum):
     def stop_recording():
         assert 'context' not in calls and 'executor' not in calls
         calls.append('recording')
+        if inject_errors:
+            assert repeated_failure.wait(1)
+            raise RuntimeError('manual STOP failed')
+
+    def spin_once(timeout_sec):
+        if inject_errors:
+            error = ValueError('spin failed')
+            spin_errors.append(error)
+            if len(spin_errors) > 1:
+                repeated_failure.set()
+            raise error
+        threading.Event().wait(0.01)
+
+    def stop_transcoder(**kwargs):
+        calls.append('transcoder')
+        if inject_errors:
+            raise RuntimeError('transcoder unavailable')
 
     node = SimpleNamespace(
         _recording=SimpleNamespace(shutdown=stop_recording),
         _inference_recording=SimpleNamespace(shutdown=lambda: calls.append('inference_recording')),
-        _transcoder=SimpleNamespace(shutdown=lambda **kw: calls.append('transcoder')),
+        _transcoder=SimpleNamespace(shutdown=stop_transcoder),
+        get_logger=lambda: SimpleNamespace(error=logged.append),
         _hub=SimpleNamespace(shutdown=lambda: calls.append('hub')),
         _conversion=SimpleNamespace(shutdown=lambda: calls.append('conversion')),
         destroy_node=lambda: calls.append('node'),
     )
     executor = SimpleNamespace(
         add_node=lambda node: None,
-        spin_once=lambda timeout_sec: threading.Event().wait(0.01),
+        spin_once=spin_once,
         shutdown=lambda: calls.append('executor'),
     )
     executors = ModuleType('rclpy.executors')
@@ -75,7 +96,18 @@ def _signal_during_wait(signum):
         'SignalHandlerOptions': SimpleNamespace(NO=0),
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), 'exec'), namespace)
-    namespace['main']()
+    if inject_errors:
+        with pytest.raises(ValueError) as exc:
+            namespace['main']()
+        assert exc.value is spin_errors[0]
+        assert logged == [
+            "Executor callback or spin failed: ValueError('spin failed')",
+            "Shutdown failed for manual recording: RuntimeError('manual STOP failed')",
+            "Shutdown failed for transcoder: RuntimeError('transcoder unavailable')",
+        ]
+    else:
+        namespace['main']()
+        assert not logged
     assert delivered
     assert calls == ['recording', 'inference_recording', 'hub', 'conversion',
                      'transcoder', 'executor', 'node', 'context']
@@ -83,10 +115,12 @@ def _signal_during_wait(signum):
 
 
 @pytest.mark.parametrize('signum', [signal.SIGINT, signal.SIGTERM])
-def test_signal_during_wait_does_not_deadlock_teardown(signum):
+@pytest.mark.parametrize('inject_errors', [False, True])
+def test_signal_during_wait_does_not_deadlock_teardown(signum, inject_errors):
     try:
         result = subprocess.run(
-            [sys.executable, __file__, str(signum)], capture_output=True, text=True, timeout=3)
+            [sys.executable, __file__, str(signum), str(int(inject_errors))],
+            capture_output=True, text=True, timeout=3)
     except subprocess.TimeoutExpired as exc:
         pytest.fail(f'Signal handler blocked teardown:\n{exc.stderr}')
     assert result.returncode == 0, result.stdout + result.stderr
@@ -111,5 +145,5 @@ def test_data_launch_allows_both_recorder_stop_waits(launch_file):
 
 if __name__ == '__main__':
     faulthandler.dump_traceback_later(1)
-    _signal_during_wait(int(sys.argv[1]))
+    _signal_during_wait(int(sys.argv[1]), bool(int(sys.argv[2])))
     faulthandler.cancel_dump_traceback_later()

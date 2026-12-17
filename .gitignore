@@ -49,6 +49,7 @@ build/
 # target is relocated to an external SSD via
 # docker/relocate_workspace_to_ssd.sh).
 docker/workspace
+docker/logs
 docker/huggingface
 docker/zenoh_cache
 

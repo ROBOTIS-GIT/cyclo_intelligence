@@ -2,6 +2,12 @@
 Changelog for package cyclo_intelligence
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* Added a daily incident log for the standard Cyclo launch at ``docker/logs/YYYY-MM-DD.log`` on the host. Restarts append a separator, and the first message after local midnight opens the next file.
+* Kept 14 calendar days of logs by default. Recreate the core container to enable the log mount; no model Worker rebuild is required for this change.
+* Contributors: Taehyeong Kim
+
 1.6.1 (2026-12-16)
 ------------------
 * Added a progress bar, transfer size, speed and estimated time remaining for Hugging Face model and dataset uploads and downloads.

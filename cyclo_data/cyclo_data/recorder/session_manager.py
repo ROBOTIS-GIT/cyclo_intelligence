@@ -18,6 +18,7 @@
 
 import json
 import errno
+import logging
 import os
 from pathlib import Path
 from copy import deepcopy
@@ -32,11 +33,9 @@ from typing import Iterator, Optional
 from huggingface_hub import HfApi
 import yaml
 from interfaces.msg import RecordingStatus
+from cyclo_data.recorder.recording_log import recording_message
 from shared.inference_recording import RECORDING_ROOT, allocate_folder, folder_name
-from cyclo_data.hub.progress_tracker import (
-    HuggingFaceLogCapture,
-    HuggingFaceProgressTqdm,
-)
+from cyclo_data.hub.progress_tracker import HuggingFaceLogCapture
 from cyclo_data.hub.transfer_progress import TransferProgress, UploadProgressStream
 # NOTE: cyclo_data importing from orchestrator.internal.* is a layering
 # violation — device_manager fits better in shared/ since it's
@@ -168,6 +167,7 @@ def readme_has_license(readme_path: Path) -> bool:
 
 class DataManager:
 
+    _logger = logging.getLogger(__name__)
     # Progress queue for multiprocessing communication
     _progress_queue = None
     _CONVERTER_UNSET = object()
@@ -176,7 +176,9 @@ class DataManager:
             self,
             save_root_path,
             robot_type,
-            task_info):
+            task_info, *, logger=None):
+        if logger is not None:
+            self._logger = logger
         self._robot_type = robot_type
         self._save_repo_name = self._make_save_repo_name(
             save_root_path,
@@ -368,7 +370,7 @@ class DataManager:
         rosbag_dir = self._save_rosbag_path
 
         if not os.path.exists(rosbag_dir):
-            print(f'[DataManager] No existing folder at {rosbag_dir}, starting from episode 0')
+            self._logger.debug(recording_message(f'No existing folder at {rosbag_dir}, starting from episode 0'))
             return 0
 
         # Find all numeric folder names and any recursively stored raw
@@ -404,7 +406,7 @@ class DataManager:
                 existing_episodes.add(int(child.name))
 
         if not existing_episodes:
-            print(f'[DataManager] No existing episodes in {rosbag_dir}, starting from episode 0')
+            self._logger.debug(recording_message(f'No existing episodes in {rosbag_dir}, starting from episode 0'))
             return 0
 
         existing_unique = sorted(existing_episodes)
@@ -416,8 +418,8 @@ class DataManager:
                 f'{len(existing_unique)} episodes '
                 f'({existing_unique[0]}..{existing_unique[-1]})'
             )
-        print(f'[DataManager] Found existing episodes {existing_text}, '
-              f'starting from episode {next_episode}')
+        self._logger.debug(recording_message(
+            f'Found existing episodes {existing_text}, starting from episode {next_episode}'))
         return next_episode
 
     def _episode_dir_has_data(self, episode_dir: Path) -> bool:
@@ -543,7 +545,7 @@ class DataManager:
             f' full_episode={full_episode} subtask={subtask}/{self._subtask_total}'
             if self._subtask_mode else ''
         )
-        print(f'[DataManager] Recording started - Episode {episode}{subtask_label}')
+        self._logger.debug(recording_message(f'Recording active: episode={episode}{subtask_label}'))
 
     def stop_recording(self, finish_full_episode: bool = True):
         """
@@ -567,8 +569,7 @@ class DataManager:
                 self._current_scenario_number = self._current_subtask_index
             self._start_time_s = 0
             total = self._record_episode_count
-        print(f'[DataManager] Recording stopped - Episode saved. '
-              f'Total episodes: {total}')
+        self._logger.debug(recording_message(f'Recording stopped: next_episode={total}'))
 
     def set_current_subtask_index(self, index: int):
         """Select the subtask slot that the next START should record."""
@@ -783,6 +784,8 @@ class DataManager:
             self._record_episode_count = self._find_next_episode_number()
             self._current_subtask_index = int(subtask_idx)
             self._current_scenario_number = self._current_subtask_index
+        self._logger.info(recording_message(
+            f'DISCARD_SEGMENT episode={full_idx} segment_index={subtask_idx} removed={len(targets)}'))
         return len(targets)
 
     def discard_full_episode(self, full_idx: int) -> int:
@@ -817,6 +820,8 @@ class DataManager:
             if self._current_full_episode_index == full_idx:
                 self._current_subtask_index = 0
                 self._current_scenario_number = 0
+        self._logger.info(recording_message(
+            f'DISCARD_EPISODE episode={full_idx} removed_segments={len(entries)} path={full_dir}'))
         return len(entries)
 
     def _validate_discard_path(self, path: Path) -> None:
@@ -865,8 +870,7 @@ class DataManager:
                 self._current_subtask_index = 0
                 self._current_scenario_number = 0
             unchanged = self._record_episode_count
-        print(f'[DataManager] Recording discarded - episode count unchanged '
-              f'({unchanged})')
+        self._logger.debug(recording_message(f'Recording idle: next_episode={unchanged}'))
 
     def is_recording(self):
         """Check if currently recording."""
@@ -1149,10 +1153,9 @@ class DataManager:
         segments_root = out_dir / 'segments'
         if segments_root.exists():
             shutil.rmtree(segments_root, ignore_errors=not inference_recording)
-        print(
-            f'[ROBOTIS] Archived full episode {full_idx}: '
-            f'{len(ordered)} segment(s), {len(output_files)} mcap file(s)'
-        )
+        self._logger.info(recording_message(
+            f'Archived episode={full_idx} | segments={len(ordered)} '
+            f'mcap_files={len(output_files)} path={out_dir}'))
         return out_dir
 
     @staticmethod
@@ -1172,8 +1175,8 @@ class DataManager:
                 shutil.copytree(src_camera_info, dst)
                 break
 
-    @staticmethod
     def _write_camera_metadata(
+        self,
         episode_dir: Path,
         *,
         image_topics: dict | None = None,
@@ -1225,7 +1228,7 @@ class DataManager:
                 ),
             )
         except Exception as exc:
-            print(f'[ROBOTIS] Failed to save camera metadata: {exc}')
+            self._logger.error(recording_message(f'Failed to save camera metadata at {metadata_path}: {exc}'))
 
     @staticmethod
     def _read_camera_metadata_rotations(episode_dir: Path) -> dict[str, int]:
@@ -1491,9 +1494,9 @@ class DataManager:
             _atomic_write_text(readme_path, desired)
             self._cached_readme_content = desired
             variant = 'with ROBOTIS license' if self._include_robotis_license else 'minimal'
-            print(f'[ROBOTIS] README.md written at: {readme_path} ({variant})')
+            self._logger.debug(recording_message(f'Wrote {readme_path} ({variant})'))
         except Exception as e:
-            print(f'[ROBOTIS] Failed to write README.md at {task_dir}: {e}')
+            self._logger.error(recording_message(f'Failed to write {readme_path}: {e}'))
 
     def save_robotis_metadata(
         self,
@@ -1540,9 +1543,9 @@ class DataManager:
             urdf_dest = os.path.join(rosbag_path, 'robot.urdf')
             try:
                 shutil.copy2(urdf_path, urdf_dest)
-                print(f'[ROBOTIS] URDF copied to: {urdf_dest}')
+                self._logger.debug(recording_message(f'Copied URDF to {urdf_dest}'))
             except Exception as e:
-                print(f'[ROBOTIS] Failed to copy URDF: {e}')
+                self._logger.error(recording_message(f'Failed to copy URDF from {urdf_path} to {urdf_dest}: {e}'))
 
         # Save metadata JSON.
         # fps is intentionally NOT recorded here — recording is rate-
@@ -1614,18 +1617,13 @@ class DataManager:
             }
         try:
             _atomic_write_json(meta_data_path, meta_data)
-            print(f'[ROBOTIS] Metadata saved to: {meta_data_path}')
-            if self._segmented_storage_mode:
-                cache = getattr(self, '_saved_subtasks_cache', {})
-                cache.setdefault(
-                    int(full_episode_index),
-                    set(),
-                ).add(int(subtask_index))
-                self._saved_subtasks_cache = cache
         except Exception as e:
-            print(f'[ROBOTIS] Failed to save metadata: {e}')
-            if getattr(self._task_info, 'task_type', '') == 'inference':
-                raise
+            raise RuntimeError(f'Failed to save metadata at {meta_data_path}: {e}') from e
+        self._logger.debug(recording_message(f'Saved metadata to {meta_data_path}'))
+        if self._segmented_storage_mode:
+            cache = getattr(self, '_saved_subtasks_cache', {})
+            cache.setdefault(int(full_episode_index), set()).add(int(subtask_index))
+            self._saved_subtasks_cache = cache
 
     def should_record_rosbag2(self):
         """In simplified mode, always record rosbag2."""
@@ -1748,8 +1746,6 @@ class DataManager:
         try:
             status, data = result_queue.get(timeout=timeout_s)
         except queue.Empty:
-            print(f'Token validation timed out after {timeout_s}s '
-                  f'for endpoint {endpoint}')
             return None
 
         if status == 'success':
@@ -1772,13 +1768,12 @@ class DataManager:
         local_dir=None,
         endpoint=None,
         token=None,
+        *, raise_on_error=False, on_warning=None,
     ):
         """Download a HuggingFace repo via the ``hf`` CLI in a PTY.
 
-        We shell out to the CLI (instead of the huggingface_hub Python API)
-        because the in-process tqdm wrapper fails to track byte counts when
-        the hf-xet accelerator is used; running the CLI under a real PTY
-        gives us native tqdm bars on the backend log.
+        Keep the CLI's terminal behaviour but do not forward arbitrary HTTP
+        output to logs. The worker reports the result with the job ID.
         """
         import ctypes
         import os
@@ -1786,7 +1781,6 @@ class DataManager:
         import re
         import select
         import signal
-        import subprocess
         import termios
 
         if local_dir:
@@ -1818,10 +1812,7 @@ class DataManager:
                 # Keep the download and the size estimate on the same revision.
                 cmd.extend(['--revision', progress.revision])
                 progress.publish()
-        print(
-            f'Starting download of {repo_id} ({repo_type}) from '
-            f'{endpoint or "<default endpoint>"} via hf CLI'
-        )
+        DataManager._logger.info('Downloading %s (%s) via hf CLI', repo_id, repo_type)
 
         # Child becomes a process-group leader + dies if our worker dies.
         # If libc cannot be loaded (musl, stripped image), surface a
@@ -1831,11 +1822,12 @@ class DataManager:
         try:
             _libc = ctypes.CDLL('libc.so.6', use_errno=True)
         except OSError as exc:
-            print(
-                f'[DataManager] WARNING: failed to load libc for '
-                f'PR_SET_PDEATHSIG ({exc}); hf download child may '
-                f'outlive this worker on crash.'
-            )
+            if on_warning is not None:
+                on_warning('child cleanup setup (PR_SET_PDEATHSIG)', exc)
+            else:
+                DataManager._logger.warning(
+                    'Cannot load libc (%s); hf download child may outlive this worker on crash',
+                    type(exc).__name__)
             _libc = None
 
         def _preexec():
@@ -1847,85 +1839,44 @@ class DataManager:
                     pass
 
         master_fd, slave_fd = pty.openpty()
-        try:
-            if progress:
-                # New PTYs have zero rows and columns. The Hub CLI can hide
-                # its progress bars when there is no space to render them.
-                termios.tcsetwinsize(slave_fd, (24, 120))
-            proc = subprocess.Popen(
-                cmd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                stdin=subprocess.DEVNULL,
-                env=env,
-                preexec_fn=_preexec,
-                close_fds=True,
-            )
-        finally:
-            os.close(slave_fd)
-
-        ansi_re = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-        buf = b''
-        try:
-            while True:
-                if proc.poll() is not None:
-                    try:
-                        data = os.read(master_fd, 8192)
-                    except OSError:
-                        data = b''
-                    if data:
-                        buf += data
-                    if not data:
-                        break
-
-                try:
-                    # 1s blocks the loop just long enough that an idle
-                    # multi-minute download polls proc.poll() ~ once per
-                    # second instead of twice. tqdm-style progress lines
-                    # arrive far more frequently than that anyway, so
-                    # latency-to-log doesn't change in practice.
-                    r, _, _ = select.select([master_fd], [], [], 1.0)
-                except (OSError, ValueError):
-                    break
-                if r:
-                    try:
-                        data = os.read(master_fd, 8192)
-                    except OSError:
-                        break
-                    if not data:
-                        break
-                    buf += data
-
-                # Split on CR or LF: tqdm uses CR for in-place updates.
-                while True:
-                    idx = -1
-                    for sep in (b'\r', b'\n'):
-                        i = buf.find(sep)
-                        if i >= 0 and (idx == -1 or i < idx):
-                            idx = i
-                    if idx < 0:
-                        break
-                    raw, buf = buf[:idx], buf[idx + 1:]
-                    line = ansi_re.sub('', raw.decode('utf-8', errors='replace')).strip()
-                    if not line:
-                        continue
-                    if progress:
-                        progress.read_line(line)
-                    print(f'[hf cli] {line}')
+        with os.fdopen(master_fd, 'rb', buffering=0) as output:
+            with os.fdopen(slave_fd, 'wb', buffering=0) as terminal:
                 if progress:
+                    # The CLI hides its progress bar on a zero-sized terminal.
+                    termios.tcsetwinsize(terminal, (24, 120))
+                proc = subprocess.Popen(
+                    cmd, stdout=terminal, stderr=terminal, stdin=subprocess.DEVNULL,
+                    env=env, preexec_fn=_preexec, close_fds=True,
+                )
+
+            # Parse progress without echoing CLI output or retaining unbounded lines.
+            ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+            pending = b''
+            while True:
+                try:
+                    ready, _, _ = select.select([output], [], [], 1.0)
+                    data = output.read(8192) if ready else None
+                except OSError:
+                    break  # A closed PTY can return EIO instead of EOF.
+                if data == b'' or (not ready and proc.poll() is not None):
+                    break
+                if progress:
+                    if data:
+                        # tqdm updates in place with CR, including across PTY reads.
+                        lines = (pending + data).replace(b'\r', b'\n').split(b'\n')
+                        pending = lines.pop()[:8192]
+                        for line in lines:
+                            progress.read_line(ansi.sub('', line.decode('utf-8', errors='replace')).strip())
                     progress.publish()
-        finally:
-            try:
-                os.close(master_fd)
-            except OSError:
-                pass
 
         return_code = proc.wait()
         if return_code == 0:
-            print(f'Download completed: {repo_id}')
+            DataManager._logger.info('Download completed: %s', repo_id)
             return str(save_dir)
 
-        print(f'Error downloading HuggingFace repo (exit={return_code}): {repo_id}')
+        if raise_on_error:
+            raise subprocess.CalledProcessError(return_code, cmd)
+        DataManager._logger.error('HF download failed (exit=%s): %s', return_code, repo_id)
         return False
 
     @classmethod
@@ -2008,7 +1959,7 @@ class DataManager:
             body += '\n'.join(extras) + '\n'
 
         Path(readme_path).write_text(body, encoding='utf-8')
-        print(f'Dataset README.md created ({len(task_instructions)} tasks)')
+        DataManager._logger.debug('Dataset README.md created (%s tasks)', len(task_instructions))
 
     @staticmethod
     def _create_model_card(local_dir, readme_path):
@@ -2078,10 +2029,10 @@ class DataManager:
             lines.append('')
 
         Path(readme_path).write_text('\n'.join(lines), encoding='utf-8')
-        print(f'Model README.md created (dataset={dataset_repo or "<none>"})')
+        DataManager._logger.debug('Model README.md created')
 
     @staticmethod
-    def _create_readme_if_not_exists(local_dir, repo_type):
+    def _create_readme_if_not_exists(local_dir, repo_type, *, on_warning=None):
         """
         Create README.md file if it doesn't exist in the folder.
 
@@ -2091,10 +2042,7 @@ class DataManager:
         readme_path = Path(local_dir) / 'README.md'
 
         if readme_path.exists():
-            print(f'README.md already exists in {local_dir}')
             return
-
-        print(f'Creating README.md in {local_dir}')
 
         try:
             if repo_type == 'dataset':
@@ -2102,9 +2050,10 @@ class DataManager:
             elif repo_type == 'model':
                 DataManager._create_model_card(local_dir, readme_path)
         except Exception as e:
-            print(f'Warning: Failed to create README.md: {e}')
-            import traceback
-            print(f'Traceback: {traceback.format_exc()}')
+            if on_warning is not None:
+                on_warning('README.md creation', e)
+            else:
+                DataManager._logger.warning('Failed to create README.md: %s', type(e).__name__)
 
     @staticmethod
     def upload_huggingface_repo(
@@ -2113,44 +2062,36 @@ class DataManager:
         local_dir,
         endpoint=None,
         token=None,
+        *, raise_on_error=False, on_warning=None,
     ):
         try:
             api = HfApi(endpoint=endpoint, token=token)
 
             # Verify authentication first
             try:
-                user_info = api.whoami()
-                print(
-                    f'Authenticated as: {user_info["name"]} '
-                    f'({endpoint or "<default endpoint>"})'
-                )
+                if 'name' not in api.whoami():
+                    raise ValueError('Missing HF user identity')
             except Exception as auth_e:
-                print(f'Authentication failed: {auth_e}')
-                print(
-                    'Please make sure a valid token is registered for this '
-                    f'endpoint: {endpoint or "<default>"}'
-                )
+                if raise_on_error:
+                    raise
+                DataManager._logger.error('HF authentication failed: %s', type(auth_e).__name__)
                 return False
 
             # Create repository
-            print(f'Creating HuggingFace repository: {repo_id}')
-            url = api.create_repo(
+            api.create_repo(
                 repo_id,
                 repo_type=repo_type,
                 private=False,
                 exist_ok=True,
             )
-            print(f'Repository created/verified: {url}')
 
             # Delete .cache folder before upload
             DataManager._delete_dot_cache_folder_before_upload(local_dir)
 
             # Create README.md if it doesn't exist
-            DataManager._create_readme_if_not_exists(
-                local_dir, repo_type
-            )
+            DataManager._create_readme_if_not_exists(local_dir, repo_type, on_warning=on_warning)
 
-            print(f'Uploading folder {local_dir} to repository {repo_id}')
+            DataManager._logger.info('Uploading %s (%s)', repo_id, repo_type)
 
             from contextlib import redirect_stderr, redirect_stdout
             import sys
@@ -2174,19 +2115,18 @@ class DataManager:
             # Create tag
             if repo_type == 'dataset':
                 try:
-                    print(f'Creating tag for {repo_id} ({repo_type})')
                     api.create_tag(repo_id=repo_id, tag='v2.1', repo_type=repo_type)
-                    print(f'Tag "v2.1" created successfully for {repo_id}')
                 except Exception as e:
-                    print(f'Warning: Failed to create tag for {repo_id} ({repo_type}): {e}')
-                    # Don't fail the entire upload just because tag creation failed
+                    if on_warning is not None:
+                        on_warning('v2.1 tag creation', e)
+                    else:
+                        DataManager._logger.warning('Failed to create v2.1 tag: %s', type(e).__name__)
 
             return True
         except Exception as e:
-            print(f'Error Uploading HuggingFace repo: {e}')
-            # Print more detailed error information
-            import traceback
-            print(f'Detailed error traceback:\n{traceback.format_exc()}')
+            if raise_on_error:
+                raise
+            DataManager._logger.error('HF upload failed: %s', type(e).__name__)
             return False
 
     @staticmethod
@@ -2194,7 +2134,7 @@ class DataManager:
         dot_cache_path = Path(local_dir) / '.cache'
         if dot_cache_path.exists():
             shutil.rmtree(dot_cache_path)
-            print(f'Deleted {local_dir}/.cache folder before upload')
+            DataManager._logger.debug('Removed local cache before upload')
 
     @staticmethod
     def delete_huggingface_repo(
@@ -2202,12 +2142,15 @@ class DataManager:
         repo_type='dataset',
         endpoint=None,
         token=None,
+        *, raise_on_error=False,
     ):
         try:
             api = HfApi(endpoint=endpoint, token=token)
             return api.delete_repo(repo_id, repo_type=repo_type)
         except Exception as e:
-            print(f'Error deleting HuggingFace repo: {e}')
+            if raise_on_error:
+                raise
+            DataManager._logger.error('HF delete failed: %s', type(e).__name__)
             return False
 
     @staticmethod

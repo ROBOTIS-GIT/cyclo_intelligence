@@ -279,13 +279,10 @@ def _read_metadata_duration_ns(episode_dir: Path) -> int:
 
 class DataEditor:
     def __init__(
-        self, *, verbose: bool = False, logger: Optional[logging.Logger] = None
+        self, *, verbose: bool = False, logger=None
     ):
         self.verbose = verbose
         self.logger = logger or _default_logger(verbose)
-
-    def _log(self, msg: str, level: int = logging.INFO) -> None:
-        self.logger.log(level, msg)
 
     # ------------------------------------------------------------------ merge
 
@@ -330,9 +327,8 @@ class DataEditor:
                 episodes = _list_episode_dirs(src)
                 source_episode_counts.append(len(episodes))
                 if not episodes:
-                    self._log(
+                    self.logger.warning(
                         f'Source task folder has no episodes, skipping: {src}',
-                        logging.WARNING,
                     )
                     continue
 
@@ -346,16 +342,15 @@ class DataEditor:
                     _rename_video_segment_dirs(dest, new_index)
                     _patch_metadata_paths(dest, new_index)
                     _patch_episode_index(dest, new_index)
-                    self._log(
+                    self.logger.info(
                         f'Merged {episode} -> {dest} (mode={"move" if move else "copy"})'
                     )
                     new_index += 1
         except Exception:
             # Best-effort cleanup so a failed merge does not leave a half-built
             # output folder behind. Source folders are left untouched.
-            self._log(
+            self.logger.error(
                 f'Merge failed, cleaning up partial output: {output_dir}',
-                logging.ERROR,
             )
             shutil.rmtree(output_dir, ignore_errors=True)
             raise
@@ -376,8 +371,7 @@ class DataEditor:
                 readme_has_license,
             )
         except Exception as exc:
-            self._log(f'README helpers unavailable, skipping merge README: {exc}',
-                      logging.WARNING)
+            self.logger.warning(f'README helpers unavailable, skipping merge README: {exc}')
             build_dataset_readme = None
             readme_has_license = None
 
@@ -391,18 +385,17 @@ class DataEditor:
                     encoding='utf-8',
                 )
                 if any_licensed and not all(readme_has_license(p) for p in src_readmes):
-                    self._log(
+                    self.logger.info(
                         f'Merge: at least one source had the ROBOTIS license; '
                         f'merged output inherits it ({out_readme}).',
-                        logging.INFO,
                     )
                 else:
                     variant = 'with license' if any_licensed else 'minimal'
-                    self._log(
+                    self.logger.info(
                         f'README generated ({variant}) for merged output: {out_readme}'
                     )
             except Exception as exc:
-                self._log(f'Merge README write failed: {exc}', logging.WARNING)
+                self.logger.warning(f'Merge README write failed: {exc}')
 
         # In move mode, drop the now-empty source dataset folders. shutil.move
         # only relocated the episode subdirs (0/, 1/, ...) — the parent shell
@@ -418,12 +411,11 @@ class DataEditor:
                     if readme.exists():
                         readme.unlink()
                     src.rmdir()
-                    self._log(f'Removed empty source dataset: {src}')
+                    self.logger.info(f'Removed empty source dataset: {src}')
                 except OSError as exc:
-                    self._log(
+                    self.logger.debug(
                         f'Source not removed (still has contents or already gone): '
                         f'{src} ({exc})',
-                        logging.DEBUG,
                     )
 
         return RosbagMergeResult(
@@ -479,7 +471,7 @@ class DataEditor:
         deleted = 0
         for i in unique_indices:
             shutil.rmtree(existing_dirs[i])
-            self._log(f'Deleted episode {i}: {existing_dirs[i]}')
+            self.logger.info(f'Deleted episode {i}: {existing_dirs[i]}')
             deleted += 1
 
         if compact:
@@ -518,7 +510,7 @@ class DataEditor:
             _rename_video_segment_dirs(final, new_index)
             _patch_metadata_paths(final, new_index)
             _patch_episode_index(final, new_index)
-            self._log(f'Compacted episode -> {final}')
+            self.logger.info(f'Compacted episode -> {final}')
 
     # -------------------------------------------------------------------- info
 

@@ -103,12 +103,10 @@ class HubService:
     # ------------------------------------------------------------------
 
     def _init_worker(self):
-        # Build the worker outside the lock — HfApiWorker() forks a child
-        # process and start() blocks on the pipe handshake.
+        # Spawn the worker outside the lock; process startup can block.
         try:
-            worker = HfApiWorker()
+            worker = HfApiWorker(logger=self._node.get_logger())
             if not worker.start():
-                self._node.get_logger().error('Failed to start HF API Worker')
                 return
         except Exception as exc:  # noqa: BLE001
             self._node.get_logger().error(f'Error initializing HF API Worker: {exc}')
@@ -123,7 +121,6 @@ class HubService:
             self._api_worker = worker
             self._status_timer = timer
             self._idle_count = 0
-        self._node.get_logger().info('HF API Worker started')
 
     def shutdown(self):
         """Explicit cleanup hook invoked by cyclo_data_node on shutdown."""
@@ -141,11 +138,13 @@ class HubService:
             response.success = False
             response.job_id = ''
             response.message = f'Unknown HF operation: {request.operation}'
+            self._node.get_logger().warning(response.message)
             return response
         if repo_type_str is None:
             response.success = False
             response.job_id = ''
             response.message = f'Unknown repo_type: {request.repo_type}'
+            self._node.get_logger().warning(f'HF {op_str} rejected: {response.message}')
             return response
 
         if request.operation == HfOperation.Request.CANCEL:
@@ -159,6 +158,7 @@ class HubService:
         if worker is None or not worker.is_busy():
             response.success = False
             response.message = 'No active Hugging Face transfer to cancel.'
+            self._node.get_logger().warning(f'HF cancel rejected: {response.message}')
             return response
         try:
             # A short transfer may already have finished since the last poll.
@@ -167,9 +167,18 @@ class HubService:
                 self._publish_hf_status(status)
                 response.success = False
                 response.message = 'The Hugging Face transfer already ended.'
+                self._node.get_logger().warning(
+                    f'HF cancel rejected: {response.message} | job_id={status["job_id"]}')
                 return response
             response.job_id = worker.job_id
+            job = f'operation={status["operation"]} repo={status["repo_id"]} job_id={worker.job_id}'
+            self._node.get_logger().info(f'HF cancel requested | {job}')
+            process = worker.process
             self._cleanup_worker()
+            if process is not None and process.is_alive():
+                self._node.get_logger().warning(f'HF cancellation unconfirmed | {job}')
+            else:
+                self._node.get_logger().info(f'HF cancellation finished locally | {job}')
             status.update(operation='stop', status='Idle', message='Transfer cancelled.', progress={})
             self._publish_hf_status(status)
             response.success = True
@@ -177,7 +186,7 @@ class HubService:
             self._publish_data_status(
                 DataOperationStatus.CANCELLED, 'cancel', response.message, response.job_id)
         except Exception as exc:  # noqa: BLE001
-            self._node.get_logger().error(f'Error during cancel: {exc}')
+            self._node.get_logger().error(f'HF cancellation failed: {type(exc).__name__} | job_id={worker.job_id}')
             response.success = False
             response.job_id = ''
             response.message = f'Cancel failed: {exc}'
@@ -188,6 +197,7 @@ class HubService:
             response.success = False
             response.job_id = ''
             response.message = 'repo_id and local_dir are required for UPLOAD/DOWNLOAD.'
+            self._node.get_logger().warning(f'HF {op_str} rejected: {response.message}')
             return response
 
         endpoint = request.endpoint
@@ -197,6 +207,8 @@ class HubService:
             # request; resolve via the endpoint store instead.
             entry = self._endpoint_store.resolve(endpoint or '')
             if entry is None:
+                self._node.get_logger().warning(
+                    f'HF {op_str} rejected: repo={request.repo_id} no registered endpoint')
                 response.success = False
                 response.job_id = ''
                 response.message = (
@@ -222,6 +234,7 @@ class HubService:
             response.success = False
             response.job_id = ''
             response.message = 'HF API Worker could not be started.'
+            self._node.get_logger().error(f'HF {op_str} rejected: {response.message}')
             return response
 
         if worker.is_busy():
@@ -242,7 +255,7 @@ class HubService:
         }
         if worker.send_request(request_data):
             self._node.get_logger().info(
-                f'HF API request sent: {op_str} {request.repo_id} via {endpoint}')
+                f'HF {op_str} queued | repo={request.repo_id} path={request.local_dir} job_id={worker.job_id}')
             response.success = True
             response.job_id = worker.job_id
             response.message = (
@@ -256,10 +269,11 @@ class HubService:
                 response.job_id,
             )
         else:
-            self._node.get_logger().error('Failed to send request to HF API Worker')
             response.success = False
             response.job_id = ''
             response.message = 'Failed to send request to HF API Worker'
+            self._node.get_logger().error(
+                f'HF {op_str} rejected: {response.message} | repo={request.repo_id}')
         return response
 
     # ------------------------------------------------------------------

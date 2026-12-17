@@ -13,6 +13,7 @@ from orchestrator.internal.communication.cyclo_data_client import CallResult, Cy
 @pytest.mark.parametrize('success', [True, False])
 def test_lost_ack_queries_only_the_original_id(state, success):
     client = CycloDataClient.__new__(CycloDataClient)
+    client._node = Mock()
     client._recording = Mock()
     requests = []
 
@@ -41,6 +42,7 @@ def test_wrong_receipt_id_or_missing_reply_remains_unconfirmed():
 
 def test_undiscovered_service_never_submits_or_creates_pending_ownership():
     client = CycloDataClient.__new__(CycloDataClient)
+    client._node = Mock()
     client._recording = Mock()
     client._recording.wait_for_service.return_value = False
     client._call = Mock()

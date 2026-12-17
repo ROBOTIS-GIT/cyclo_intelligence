@@ -10,6 +10,7 @@ from launch.actions import (
 )
 from launch.event_handlers import OnProcessExit, OnProcessStart
 from launch.events import Shutdown
+from launch.logging import get_logger
 from launch.substitutions import EnvironmentVariable
 
 
@@ -45,7 +46,11 @@ def managed_runtime_actions(dependents, *, startup_timeout_s=30.0):
             if ready:
                 return list(dependents)
             if time.monotonic() >= deadline:
-                return [EmitEvent(event=Shutdown(reason='Policy Runtime startup timed out'))]
+                reason = 'Policy Runtime startup timed out'
+                # Shutdown.reason is not printed when the child exits cleanly on SIGINT.
+                get_logger('launch').error(
+                    f'{reason} | pid={event.pid} timeout_s={startup_timeout_s} marker={marker}')
+                return [EmitEvent(event=Shutdown(reason=reason))]
             return [TimerAction(period=0.1, actions=[OpaqueFunction(function=poll)])]
 
         return [OpaqueFunction(function=poll)]

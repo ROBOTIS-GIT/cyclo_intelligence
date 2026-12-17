@@ -2,6 +2,10 @@
 Changelog for package interfaces
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* None
+
 1.6.1 (2026-12-16)
 ------------------
 * Added ``HFTransferProgress`` on ``/huggingface/transfer_progress`` with the job ID returned by ``/data/hub``, transfer status, 64-bit byte counts, speed and estimated time remaining.

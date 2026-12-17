@@ -30,8 +30,6 @@ from orchestrator.internal.communication.container_service_client import (
     ContainerServiceClient,
 )
 
-logger = logging.getLogger(__name__)
-
 
 class ZenohTrainingManager:
     """
@@ -84,6 +82,10 @@ class ZenohTrainingManager:
         self.resume_model_path = None
         self.stop_event = threading.Event()
 
+    @property
+    def _logger(self):
+        return self._node.get_logger() if self._node is not None else logging.getLogger(__name__)
+
     def connect(self, node: Node = None) -> bool:
         if self._connected:
             return True
@@ -114,10 +116,11 @@ class ZenohTrainingManager:
 
             if self._current_status == 'training' and new_status == 'idle':
                 self._training_completed = True
-                logger.info('Training completed (state changed to idle)')
+                self._logger.info(f'Training completed: prefix={self._service_prefix} step={self._current_step}')
             elif new_status == 'error':
                 self._training_completed = True
-                logger.error('Training failed with error')
+                if self._current_status != 'error':
+                    self._logger.error(f'Training failed: prefix={self._service_prefix} step={self._current_step}')
 
             self._current_status = new_status
             callback = self._status_callback
@@ -229,7 +232,7 @@ class ZenohTrainingManager:
             time.sleep(1)
 
             if time.time() - start_time > timeout:
-                logger.warning(f'Training timeout after {timeout}s')
+                self._logger.warning(f'Training timeout after {timeout}s: prefix={self._service_prefix}')
                 break
 
         with self._status_lock:
