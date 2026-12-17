@@ -102,13 +102,20 @@ orchestrator/
 
 ## Live camera previews
 
-The Record and Inference grids request `type=cyclo_preview` for the ZED stereo
-head and left/right wrist topics in the FFW configurations. The
-[`web_preview`](web_preview) plugin runs inside `web_video_server` and subscribes
-to the existing `/compressed` topics while a tile is visible. It sends JPEG
-quality 60 at up to 15 Hz. A 1280×720 head image decodes directly to 640×360
-YUV. Wrist images stay at 640×480. Recording and inference keep subscribing
-to the original camera topics. Each open HTTP stream has its own encoder.
+The Record and Inference grids request `type=cyclo_preview` for every camera.
+The [web_preview](web_preview) plugin uses the incoming frame size, so camera
+names and robot settings do not select a resolution. It keeps the entire
+image, limits width to 640 pixels, and rounds the proportional height to the
+nearest pixel. For example, 1920×1080 becomes 640×360 and 800×600 becomes
+640×480. A 424×240 frame stays 424×240. The output is JPEG quality 60 at
+up to 15 Hz, including for images that already fit.
+
+The plugin prefers the existing compressed transport and can also read
+raw `sensor_msgs/Image` topics. Where possible TurboJPEG decodes directly
+at the target scale in YUV. For intermediate sizes it decodes at the
+smallest supported scale covering the target and resizes the full frame.
+Each visible tile has its own encoder. Recording and inference continue to
+consume the original camera topics.
 
 The core image builds the nested `cyclo_web_preview` package with
 `libturbojpeg` and `web_video_server` 3.1 or later. Rebuild the core image
@@ -118,10 +125,9 @@ and `colcon build --paths`, source the workspace, then restart the video
 server. Verify that the server loads `cyclo_web_preview/stream/cyclo_preview`
 and that the browser requests `type=cyclo_preview`.
 
-Without the plugin, the grid tries stock MJPEG at the same size and quality.
-If the server cannot start MJPEG on a compressed-only graph, the grid falls
-back to the original stream. Unsupported camera dimensions also pass through
-unchanged.
+On a server without the plugin, the grid tries stock MJPEG at quality 60
+without forcing dimensions, then the original transport. These compatibility
+paths do not enforce the preview size and rate limits.
 
 ## BT node lifecycle
 

@@ -46,7 +46,7 @@ TEST(PreviewJpeg, PreservesSourceAndCameraAspectRatio)
       input.resize(bytes);
       const auto original = input;
       std::vector<unsigned char> output;
-      ASSERT_TRUE(codec.encode(input, height, output));
+      ASSERT_TRUE(codec.encode(input, output));
       EXPECT_EQ(input, original);
       EXPECT_NE(output, original);
       int width, rows, subsampling, color;
@@ -55,18 +55,62 @@ TEST(PreviewJpeg, PreservesSourceAndCameraAspectRatio)
       EXPECT_EQ(width, 640);
       EXPECT_EQ(rows, height);
       EXPECT_EQ(subsampling, sampling);
-      EXPECT_FALSE(codec.encode(input, height == 360 ? 480 : 360, output));
     }
   }
 }
 
-TEST(PreviewJpeg, RejectsBadInputAndUnboundedSizes)
+TEST(PreviewJpeg, ResizesWholeFramesAndAdaptsToChangingResolution)
 {
   PreviewJpeg codec;
-  std::vector<unsigned char> output;
-  EXPECT_FALSE(codec.encode({}, 360, output));
-  EXPECT_FALSE(codec.encode({0xff, 0xd8, 0x00}, 480, output));
-  EXPECT_FALSE(codec.encode({1}, 123456789, output));
+  struct Case {int width, height, expected_width, expected_height;};
+  for (const auto & c : std::vector<Case>{
+      {1920, 1080, 640, 360}, {1280, 960, 640, 480}, {1280, 720, 640, 360},
+      {800, 600, 640, 480}, {672, 376, 640, 358}, {641, 479, 640, 478},
+      {640, 361, 640, 361}, {424, 240, 424, 240}, {321, 241, 321, 241},
+      {480, 800, 480, 800}, {960, 1280, 640, 853}})
+  {
+    SCOPED_TRACE(std::to_string(c.width) + "x" + std::to_string(c.height));
+    cv::Mat source(c.height, c.width, CV_8UC3, cv::Scalar::all(128));
+    for (int i = 0; i < 4; ++i) {
+      const cv::Rect corner(i & 1 ? c.width - 48 : 0, i & 2 ? c.height - 48 : 0, 48, 48);
+      source(corner).setTo(cv::Scalar::all(20 + 70 * i));
+    }
+    PreviewJpeg::Bytes input, output;
+    ASSERT_TRUE(cv::imencode(".jpg", source, input, {cv::IMWRITE_JPEG_QUALITY, 95}));
+    const auto original = input;
+    ASSERT_TRUE(codec.encode(input, output));
+    EXPECT_EQ(input, original);
+    const auto result = cv::imdecode(output, cv::IMREAD_GRAYSCALE);
+    ASSERT_EQ(result.size(), cv::Size(c.expected_width, c.expected_height));
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_NEAR(result.at<uchar>(i & 2 ? result.rows - 5 : 4, i & 1 ? result.cols - 5 : 4),
+        20 + 70 * i, 8);
+    }
+  }
+}
+
+TEST(PreviewJpeg, ResizesPngAndRawImagesWithoutUpscaling)
+{
+  PreviewJpeg codec;
+  for (const auto size : {cv::Size(320, 240), cv::Size(1024, 768)}) {
+    cv::Mat source(size, CV_8UC3, cv::Scalar::all(80));
+    PreviewJpeg::Bytes png, output;
+    ASSERT_TRUE(cv::imencode(".png", source, png));
+    const auto expected = size.width > 640 ? cv::Size(640, 480) : size;
+    ASSERT_TRUE(codec.encode(png, output));
+    ASSERT_EQ(cv::imdecode(output, cv::IMREAD_COLOR).size(), expected);
+    ASSERT_TRUE(codec.encode(source, output));
+    ASSERT_EQ(cv::imdecode(output, cv::IMREAD_COLOR).size(), expected);
+  }
+}
+
+TEST(PreviewJpeg, RejectsBadInput)
+{
+  PreviewJpeg codec;
+  PreviewJpeg::Bytes output;
+  EXPECT_FALSE(codec.encode(PreviewJpeg::Bytes{}, output));
+  EXPECT_FALSE(codec.encode(PreviewJpeg::Bytes{0xff, 0xd8, 0x00}, output));
+  EXPECT_FALSE(codec.encode(cv::Mat(), output));
   EXPECT_TRUE(output.empty());
 }
 

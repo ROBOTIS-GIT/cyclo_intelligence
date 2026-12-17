@@ -1,14 +1,16 @@
 // Copyright 2026 ROBOTIS CO., LTD.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
-#include <vector>
 
+#include <cv_bridge/cv_bridge.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/msg/image.hpp>
 #include <web_video_server/multipart_stream.hpp>
 #include <web_video_server/streamer.hpp>
 
@@ -17,6 +19,7 @@
 namespace cyclo_web_preview
 {
 using sensor_msgs::msg::CompressedImage;
+using sensor_msgs::msg::Image;
 using Clock = std::chrono::steady_clock;
 
 // Use the server's core API. Linking the other streamers' plugin library here
@@ -35,8 +38,29 @@ public:
       return;
     }
     stream_.send_initial_header();
+    const auto qos = rclcpp::SensorDataQoS().keep_last(1);
+    // Prefer compressed transport, including cameras with a custom topic
+    // name. A raw-only publisher can use the same preview encoder.
+    const auto topics = node->get_topic_names_and_types();
+    const auto publishes = [&topics](const std::string & name, const char * type) {
+        const auto it = topics.find(name);
+        return it != topics.end() &&
+               std::find(it->second.begin(), it->second.end(), type) != it->second.end();
+      };
+    const auto compressed = topic_ + "/compressed";
+    if (!publishes(compressed, "sensor_msgs/msg/CompressedImage") &&
+      publishes(topic_, "sensor_msgs/msg/Image"))
+    {
+      subscription_ = node->create_subscription<Image>(
+        topic_, qos, [weak = weak_from_this()](Image::ConstSharedPtr frame) {
+          if (auto self = weak.lock()) {
+            self->send(frame);
+          }
+        });
+      return;
+    }
     subscription_ = node->create_subscription<CompressedImage>(
-      topic_ + "/compressed", rclcpp::SensorDataQoS().keep_last(1),
+      publishes(topic_, "sensor_msgs/msg/CompressedImage") ? topic_ : compressed, qos,
       [weak = weak_from_this()](CompressedImage::ConstSharedPtr frame) {
         if (auto self = weak.lock()) {
           self->send(frame);
@@ -50,33 +74,42 @@ public:
   void restream_frame(std::chrono::duration<double>) override {}
 
 private:
-  void send(const CompressedImage::ConstSharedPtr & frame)
+  bool encode(const CompressedImage::ConstSharedPtr & frame, PreviewJpeg::Bytes & jpeg)
+  {
+    return codec_.encode(frame->data, jpeg);
+  }
+
+  bool encode(const Image::ConstSharedPtr & frame, PreviewJpeg::Bytes & jpeg)
+  {
+    return codec_.encode(cv_bridge::toCvShare(frame, "bgr8")->image, jpeg);
+  }
+
+  template<typename Frame>
+  void send(const Frame & frame)
   {
     const auto now = Clock::now();
     if (stopped_ || !rate_.accept(now)) {
       return;
     }
     try {
-      std::vector<unsigned char> jpeg;
-      if (codec_.encode(frame->data, height_, jpeg)) {
+      PreviewJpeg::Bytes jpeg;
+      if (encode(frame, jpeg)) {
         stream_.send_part_and_clear(now, "image/jpeg", jpeg);
-      } else {
-        // Keep an unexpected camera resolution or PNG stream viewable.
-        const auto type = frame->format.find("png") != std::string::npos ?
-          "image/png" : "image/jpeg";
-        stream_.send_part(now, type, boost::asio::buffer(frame->data), frame);
       }
+    } catch (const cv_bridge::Exception & e) {
+      RCLCPP_WARN_ONCE(logger_, "Cannot convert preview image: %s", e.what());
+    } catch (const cv::Exception & e) {
+      RCLCPP_WARN_ONCE(logger_, "Cannot encode preview image: %s", e.what());
     } catch (const boost::system::system_error &) {
       stop();  // Client disconnected. Server cleanup releases the subscription.
     }
   }
 
-  const int height_ = request_.get_query_param_value_or_default<int>("height", 0);
   web_video_server::MultipartStream stream_{connection_};
   std::atomic<bool> stopped_{false};
   PreviewRate rate_;
   PreviewJpeg codec_;
-  rclcpp::Subscription<CompressedImage>::SharedPtr subscription_;
+  rclcpp::SubscriptionBase::SharedPtr subscription_;
 };
 
 class PreviewFactory final : public web_video_server::StreamerFactoryInterface

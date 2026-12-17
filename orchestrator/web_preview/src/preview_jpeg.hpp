@@ -4,8 +4,13 @@
 #pragma once
 
 #include <turbojpeg.h>
+#include <boost/endian/conversion.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -34,32 +39,109 @@ private:
   std::chrono::steady_clock::time_point next_{};
 };
 
+inline cv::Size preview_size(int width, int height)
+{
+  constexpr int max_width = 640;
+  if (width <= max_width) {
+    return {width, height};
+  }
+  // Round once from the source aspect ratio, even when the decoder scales first.
+  const int rows = static_cast<int>((int64_t{height} * max_width + width / 2) / width);
+  return {max_width, std::max(1, rows)};
+}
+
 class PreviewJpeg
 {
 public:
-  // Only the two camera profiles are supported. Bound all scratch buffers
-  // independently of JPEG headers and HTTP query parameters.
-  bool encode(const std::vector<unsigned char> & input, int height,
-    std::vector<unsigned char> & output)
+  using Bytes = std::vector<unsigned char>;
+
+  bool encode(const Bytes & input, Bytes & output)
   {
-    if (!decoder_ || !encoder_ || input.empty() || (height != 360 && height != 480)) {
+    if (!decoder_ || !encoder_ || input.empty()) {
       return false;
     }
     int w, h, sampling, color;
     if (tjDecompressHeader3(decoder_.get(), input.data(), input.size(),
-      &w, &h, &sampling, &color) != 0 || color != TJCS_YCbCr)
+      &w, &h, &sampling, &color) != 0)
+    {
+      // PNG stores its dimensions in the IHDR chunk. Bound the decoded
+      // allocation before passing a compressed frame to OpenCV.
+      if (input.size() < 24 || boost::endian::load_big_u32(input.data()) != 0x89504e47 ||
+        !valid_size(boost::endian::load_big_u32(input.data() + 16),
+        boost::endian::load_big_u32(input.data() + 20)))
+      {
+        return false;
+      }
+      return encode(cv::imdecode(input, cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION), output);
+    }
+    if (!valid_size(w, h)) {
+      return false;
+    }
+    const auto target = preview_size(w, h);
+    const auto decode = decode_size(w, h, target);
+    if (color == TJCS_YCbCr && decode == target) {
+      return encode_yuv(input, target.width, target.height, sampling, output);
+    }
+
+    // For other ratios decode at the smallest supported scale covering the
+    // target, then resize the entire frame once. Never enlarge a decoded frame.
+    decoded_.create(decode, CV_8UC3);
+    if (tjDecompress2(decoder_.get(), input.data(), input.size(), decoded_.data,
+      decode.width, 0, decode.height, TJPF_BGR, TJFLAG_FASTDCT) != 0)
     {
       return false;
     }
-    constexpr int width = 640;
-    if (!((w == width && h == height) || (w == width * 2 && h == height * 2))) {
-      return false;
-    }
+    return encode_pixels(decoded_, target, output);
+  }
 
-    // Decode 720p directly at 1/2 scale. Keep the original chroma sampling
-    // and never allocate a full-size RGB image or convert through BGR.
+  bool encode(const cv::Mat & image, Bytes & output)
+  {
+    return !image.empty() && encode_pixels(image, preview_size(image.cols, image.rows), output);
+  }
+
+private:
+  static constexpr int quality = 60;
+
+  static bool valid_size(uint32_t width, uint32_t height)
+  {
+    return width && height && uint64_t{width} * height <= 64 * 1024 * 1024;
+  }
+
+  static cv::Size decode_size(int w, int h, cv::Size target)
+  {
+    cv::Size best(w, h);
+    if (best == target) {
+      return best;
+    }
+    int count = 0;
+    const auto factors = tjGetScalingFactors(&count);
+    for (int i = 0; i < count; ++i) {
+      const auto factor = factors[i];
+      const cv::Size candidate(TJSCALED(w, factor), TJSCALED(h, factor));
+      if (candidate.width >= target.width && candidate.height >= target.height &&
+        candidate.width <= best.width && candidate.height <= best.height)
+      {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  bool encode_pixels(const cv::Mat & image, cv::Size target, Bytes & output)
+  {
+    const bool resize = image.size() != target;
+    if (resize) {
+      cv::resize(image, resized_, target, 0, 0, cv::INTER_LINEAR);
+    }
+    return cv::imencode(".jpg", resize ? resized_ : image, output,
+      {cv::IMWRITE_JPEG_QUALITY, quality});
+  }
+
+  // Exact decoder scales, including 1:1 and 1:2, need no RGB conversion.
+  bool encode_yuv(const Bytes & input, int width, int height, int sampling, Bytes & output)
+  {
     const auto size = tjBufSizeYUV2(width, 1, height, sampling);
-    if (size > width * height * 3UL) {
+    if (size == static_cast<unsigned long>(-1)) {
       return false;
     }
     yuv_.resize(size);
@@ -68,26 +150,28 @@ public:
     {
       return false;
     }
-
     unsigned long bytes = tjBufSize(width, height, sampling);
+    if (bytes == static_cast<unsigned long>(-1)) {
+      return false;
+    }
     jpeg_.resize(bytes);
     auto * destination = jpeg_.data();
     if (tjCompressFromYUV(encoder_.get(), yuv_.data(), width, 1, height, sampling,
-      &destination, &bytes, 60, TJFLAG_NOREALLOC | TJFLAG_FASTDCT) != 0)
+      &destination, &bytes, quality, TJFLAG_NOREALLOC | TJFLAG_FASTDCT) != 0)
     {
       return false;
     }
-    // The HTTP write owns this frame while the codec reuses both buffers.
     output.assign(destination, destination + bytes);
     return true;
   }
 
-private:
   using Handle = std::unique_ptr<void, decltype(&tjDestroy)>;
   Handle decoder_{tjInitDecompress(), tjDestroy};
   Handle encoder_{tjInitCompress(), tjDestroy};
-  std::vector<unsigned char> yuv_;
-  std::vector<unsigned char> jpeg_;
+  Bytes yuv_;
+  Bytes jpeg_;
+  cv::Mat decoded_;
+  cv::Mat resized_;
 };
 
 }  // namespace cyclo_web_preview

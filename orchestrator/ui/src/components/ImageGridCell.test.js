@@ -136,7 +136,7 @@ test('rotation and changed incoming resolution preserve the stream and separate 
 test('topic/host changes and activation replace streams; teardown cancels retries and late callbacks', () => {
   const { update, store, unmount } = mountCell();
   const first = screen.getByRole('img');
-  expect(first.src).toContain('default_transport=compressed&topic=/camera/image&');
+  expect(first.src).toContain('type=cyclo_preview&topic=/camera/image&');
   const lateError = first.onerror;
   update({ topic: '/other/image/compressed' });
   act(() => jest.advanceTimersByTime(500));
@@ -250,22 +250,26 @@ test.each([4, 6])('grid width changes rebalance %i real camera cells without rec
 });
 
 test.each([
-  ['/zed/zed_node/left/image_rect_color', 360],
-  ['/zed/zed_node/right/image_rect_color', 360],
-  ['/camera_left/camera_left/color/image_rect_raw', 480],
-  ['/camera_right/camera_right/color/image_rect_raw', 480],
-])('requests a reduced JPEG preview for %s and supports older servers', (base, height) => {
-  const { update } = mountCell({ topic: `${base}/compressed` });
+  '/zed/zed_node/left/image_rect_color/compressed',
+  '/camera_left/camera_left/color/image_rect_raw/compressed',
+  '/camera_head/camera_head/color/image_raw/compressed',
+  '/camera/cam_wrist/color/image_rect_raw/compressed',
+  '/camera1/image_raw/compressed',
+  '/new_robot/overhead/stream',
+])('requests the same size-independent preview for %s', (topic) => {
+  const base = topic.replace(/\/compressed$/, '');
+  const { update } = mountCell({ topic });
   const first = screen.getByRole('img');
-  expect(first.src).toContain(`type=cyclo_preview&height=${height}&topic=${base}&`);
+  expect(first.src).toContain(`type=cyclo_preview&topic=${base}&`);
   update({ rotationDegrees: 270, idx: 3, label: 'camera' });
   expect(screen.getByRole('img')).toBe(first);
   fireEvent.error(first);
   const stock = screen.getByRole('img');
-  expect(stock.src).toContain(`type=mjpeg&width=640&height=${height}&quality=60&default_transport=compressed`);
+  expect(stock.src).toContain('type=mjpeg&quality=60&default_transport=compressed');
   expect(stock.src).toContain(`&topic=${base}&`);
+  expect(stock.src).not.toMatch(/(width|height)=/);
   fireEvent.error(stock);
-  expect(screen.getByRole('img').src).toContain(`type=ros_compressed&default_transport=compressed&topic=${base}&`);
+  expect(screen.getByRole('img').src).toContain(`type=ros_compressed&quality=60&default_transport=compressed&topic=${base}&`);
 });
 
 test('a transient error after a preview frame retries the same low-CPU stream', () => {
@@ -275,12 +279,7 @@ test('a transient error after a preview frame retries the same low-CPU stream', 
   fireEvent.error(first);
   act(() => jest.advanceTimersByTime(1000));
   expect(screen.getByRole('img')).not.toBe(first);
-  expect(screen.getByRole('img').src).toContain('type=cyclo_preview&height=360');
-});
-
-test('unrelated cameras keep their existing transport and dimensions', () => {
-  mountCell({ topic: '/camera1/image_raw/compressed' });
-  expect(screen.getByRole('img').src).toContain('type=ros_compressed&default_transport=compressed&topic=/camera1/image_raw&');
+  expect(screen.getByRole('img').src).toContain('type=cyclo_preview&topic=');
 });
 
 test('an empty stock MJPEG response falls back even without a browser error', () => {
