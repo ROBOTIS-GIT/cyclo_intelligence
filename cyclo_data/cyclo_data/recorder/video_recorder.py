@@ -55,6 +55,8 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
 
+from cyclo_data.recorder.recording_log import recording_message
+
 
 _SUB_QOS = QoSProfile(
     depth=200,
@@ -478,9 +480,7 @@ class VideoRecorder:
                 for stream in streams:
                     self._write_stats_json(stream)
                     stats[stream.name] = self._public_stats(stream)
-                    self._node.get_logger().info(
-                        f"VideoRecorder: {stream.name} stats {stats[stream.name]}"
-                    )
+                    self._log_stream_stats(stream.name, stats[stream.name])
                     stream.worker = None
                     stream.raw_worker = None
                     stream.metadata_worker = None
@@ -491,6 +491,40 @@ class VideoRecorder:
                     stream.stats_path = None
 
             return stats
+
+    def _log_stream_stats(self, name, stats):
+        """Summarize the completed drain; keep the full snapshot in the recording."""
+        received = stats["frames_received"]
+        written = stats["frames_written"]
+        metadata = stats["frames_metadata_written"]
+        dropped = stats["frames_dropped_queue"] + stats["frames_dropped_invalid"]
+        counts = (f"received={received} written={written} metadata={metadata} "
+                  f"dropped={dropped} remux={stats['remux_status']}")
+        errors = [f"{key}={stats[key]}" for key in ("raw_write_error", "metadata_error", "remux_error")
+                  if stats[key]]
+        warnings = []
+        if not received:
+            warnings.append("no frames received")
+        elif dropped:
+            warnings.append(
+                f"frame drops: queue={stats['frames_dropped_queue']} invalid={stats['frames_dropped_invalid']}")
+        elif received != written or written != metadata:
+            warnings.append("frame counts differ")
+        if stats["pressure_warning_count"]:
+            warnings.append(f"queue pressure x{stats['pressure_warning_count']}")
+        if stats["timestamp_warning_count"]:
+            warnings.append(f"timestamp skew x{stats['timestamp_warning_count']}")
+        summary = f"Camera {name}"
+        if errors or warnings:
+            summary += ": " + "; ".join(errors + warnings)
+        logger = self._node.get_logger()
+        message = recording_message(f"{summary} | {counts}")
+        if errors:
+            logger.error(message)
+        elif warnings:
+            logger.warning(message)
+        else:
+            logger.info(message)
 
     def reconfigure(self, cameras: Dict[str, str]) -> None:
         with self._lifecycle_lock:

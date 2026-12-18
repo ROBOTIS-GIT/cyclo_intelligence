@@ -35,6 +35,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, Optional
 
 from interfaces.msg import TrainingProgress
@@ -48,22 +49,15 @@ from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-logger = logging.getLogger(__name__)
 
-
-def _env_float(name: str, default: float) -> float:
+def _env_float(name: str, default: float, logger) -> float:
     value = os.environ.get(name)
     if value is None or value.strip() == '':
         return default
     try:
         parsed = float(value)
     except ValueError:
-        logger.warning(
-            "Invalid %s=%r; using default %.1fs",
-            name,
-            value,
-            default,
-        )
+        logger.warning(f"Invalid {name}={value!r}; using default {default:.1f}s")
         return default
     return parsed if parsed > 0 else default
 
@@ -156,6 +150,10 @@ class ContainerServiceClient:
     CMD_UNLOAD = 5
     CMD_UPDATE_INSTRUCTION = 6
     CMD_STATUS = 7
+    _LIFECYCLE = {
+        CMD_LOAD: 'LOAD', CMD_START: 'START', CMD_PAUSE: 'PAUSE',
+        CMD_RESUME: 'RESUME', CMD_STOP: 'STOP', CMD_UNLOAD: 'UNLOAD',
+    }
 
     def __init__(
         self,
@@ -167,6 +165,7 @@ class ContainerServiceClient:
         inference_only: bool = False,
     ):
         self._node = node
+        self._logger = node.get_logger() if node is not None else logging.getLogger(__name__)
         self._service_prefix = service_prefix
         self._command_observer = command_observer
         self._inference_only = inference_only
@@ -174,10 +173,12 @@ class ContainerServiceClient:
         self.load_timeout_sec = _env_float(
             "INFERENCE_LOAD_TIMEOUT_SEC",
             7200.0,
+            self._logger,
         )
         self.load_availability_timeout_sec = _env_float(
             "INFERENCE_LOAD_AVAILABILITY_TIMEOUT_SEC",
             180.0,
+            self._logger,
         )
         self._connected = False
         self._cancelled = threading.Event()
@@ -226,7 +227,7 @@ class ContainerServiceClient:
             return True
 
         if self._node is None:
-            logger.error("No ROS2 node provided")
+            self._logger.error("No ROS2 node provided")
             return False
 
         try:
@@ -258,13 +259,10 @@ class ContainerServiceClient:
             )
 
             self._connected = True
-            logger.info(
-                f"Connected to container services "
-                f"(prefix={self._service_prefix})"
-            )
+            self._logger.info(f"Created container service clients: prefix={self._service_prefix}")
             return True
         except Exception as e:
-            logger.error(f"Service client connection failed: {e}")
+            self._logger.error(f"Failed to create container service clients: prefix={self._service_prefix}: {e}")
             return False
 
     def disconnect(self):
@@ -287,7 +285,7 @@ class ContainerServiceClient:
                 try:
                     self._node.destroy_client(client)
                 except Exception as e:
-                    logger.debug(f"Error destroying client {name}: {e}")
+                    self._logger.debug(f"Error destroying client {name}: prefix={self._service_prefix}: {e}")
 
         self._inference_command_client = None
         self._stop_client = None
@@ -336,7 +334,7 @@ class ContainerServiceClient:
                     request_id="",
                 )
 
-            logger.debug(f"Calling service {service_name}")
+            self._logger.debug(f"Calling service {service_name}")
             future = client.call_async(request)
 
             # Wait for the executor to resolve the future.
@@ -377,7 +375,7 @@ class ContainerServiceClient:
                     request_id="",
                 )
         except Exception as e:
-            logger.error(f"Service call to {service_name} failed: {e}")
+            self._logger.error(f"Service call to {service_name} failed: prefix={self._service_prefix}: {e}")
             return ServiceResponse(
                 success=False,
                 message=f"Service call failed: {str(e)}",
@@ -483,11 +481,19 @@ class ContainerServiceClient:
             else (timeout_sec if command == self.CMD_STATUS else 10.0)
         )
 
+        # Keep polling and the instruction payload out of the incident log.
+        action = self._LIFECYCLE.get(command)
+        if action:
+            call_id = uuid.uuid4().hex
+            target = f' policy={policy_id} model={model_path}' if command == self.CMD_LOAD else ''
+            self._logger.info(
+                f'Inference {action} requested | worker={self._service_prefix}{target} call_id={call_id}')
+            started = time.monotonic()
         observer = self._command_observer if command != self.CMD_STATUS else None
         if observer:
             observer(True)
         try:
-            return self._call_service(
+            result = self._call_service(
                 self._inference_command_client,
                 request,
                 self.service_inference_command,
@@ -497,6 +503,19 @@ class ContainerServiceClient:
         finally:
             if observer:
                 observer(False)
+        if action:
+            elapsed_ms = (time.monotonic() - started) * 1000
+            state = (getattr(result, 'data', None) or {}).get('runtime_state')
+            details = (f'worker={self._service_prefix} state={state or "unknown"} '
+                       f'elapsed_ms={elapsed_ms:.0f} call_id={call_id}')
+            if getattr(result, 'success', False):
+                self._logger.info(f'Inference {action} acknowledged | {details}')
+            elif state:
+                self._logger.warning(f'Inference {action} rejected: {result.message} | {details}')
+            else:
+                reason = getattr(result, 'message', 'no response')
+                self._logger.warning(f'Inference {action} not confirmed: {reason} | {details}')
+        return result
 
     # --- Training services ---
 
@@ -597,5 +616,5 @@ class ContainerServiceClient:
             )
             return True
         except Exception as e:
-            logger.error(f'Failed to subscribe to progress: {e}')
+            self._logger.error(f'Failed to subscribe to {self.topic_progress}: {e}')
             return False

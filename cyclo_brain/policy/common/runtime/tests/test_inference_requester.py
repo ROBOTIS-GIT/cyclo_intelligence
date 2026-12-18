@@ -33,11 +33,29 @@ class FakeEngineClient:
 class InferenceRequesterTests(unittest.TestCase):
     def test_only_describe_propagates_transport_timeout(self):
         requester = InferenceRequester(FakeEngineClient([TimeoutError()] * 3))
-        with self.assertRaises(TimeoutError):
+        with self.assertRaisesRegex(TimeoutError, "Worker DESCRIBE seq=1: no usable reply"):
             requester.describe()
-        for response in (requester.get_action("task"), requester.load_policy(object())):
+        action = requester.get_action("task")
+        self.assertFalse(action.success)
+        self.assertIn("timed out", action.message)
+        load = requester.load_policy(object())
+        self.assertFalse(load.success)
+        self.assertIn("Worker LOAD seq=3: no usable reply", load.message)
+
+    def test_only_a_matching_negative_load_reply_is_a_worker_rejection(self):
+        requester = InferenceRequester(FakeEngineClient([
+            EngineCommandResponse(success=False, seq_id=1, message="missing weights"),
+            EngineCommandResponse(success=False, seq_id=2),
+            ConnectionError("connection closed"),
+            EngineCommandResponse(success=False, seq_id=1, message="obsolete reason"),
+        ]))
+        for expected in ("Worker LOAD rejected: missing weights",
+                         "Worker LOAD rejected: no reason provided",
+                         "Worker LOAD transport error: connection closed",
+                         "stale engine response discarded: expected seq=4, got seq=1"):
+            response = requester.load_policy(object())
             self.assertFalse(response.success)
-            self.assertIn("timed out", response.message)
+            self.assertEqual(response.message, expected)
 
     def test_get_action_default_timeout_is_five_seconds(self) -> None:
         client = FakeEngineClient(

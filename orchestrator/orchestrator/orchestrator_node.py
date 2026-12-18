@@ -30,6 +30,7 @@ import time
 import traceback
 import uuid
 from typing import Optional
+from urllib.parse import urlsplit
 
 from ament_index_python.packages import get_package_share_directory
 from interfaces.msg import (
@@ -62,6 +63,7 @@ from interfaces.srv import (
 from orchestrator.internal.communication.communicator import Communicator
 from orchestrator.internal.communication.cyclo_data_client import CycloDataClient
 from orchestrator.internal.communication.inference_recording import InferenceRecording
+from orchestrator.operations_log import redact_credentials
 from shared.policy_catalog import execution_mode
 from shared.recording_contract import MANUAL_RECORDING
 # DataManager is imported only for its whoami_huggingface @staticmethod
@@ -1039,13 +1041,15 @@ class OrchestratorNode(Node):
             response.message = 'token is required'
             return response
 
-        self.get_logger().info(
-            f'register_hf_user: endpoint={endpoint!r} token=<{len(token)} chars>'
-        )
-
         try:
+            host = urlsplit(endpoint).hostname or '<unknown>'
+        except ValueError:
+            host = '<invalid>'
+        try:
+            self.get_logger().info(f'Validating HF credentials | host={host}')
             user_ids = DataManager.whoami_huggingface(endpoint, token)
             if not user_ids:
+                self.get_logger().warning(f'HF credential validation timed out | host={host}')
                 response.user_id_list = []
                 response.success = False
                 response.message = (
@@ -1060,16 +1064,14 @@ class OrchestratorNode(Node):
                 token=token,
                 user_id=primary_user,
             )
-            self.get_logger().info(
-                f'Registered HF token for {endpoint} ({primary_user})'
-            )
+            self.get_logger().info(f'Registered HF credentials | host={host}')
             response.user_id_list = user_ids
             response.success = True
             response.message = (
                 f'Token validated and stored for {endpoint} ({primary_user})'
             )
         except Exception as e:
-            self.get_logger().error(f'Error in set_hf_user_callback: {str(e)}')
+            self.get_logger().error(f'HF credential registration failed: {type(e).__name__}')
             response.user_id_list = []
             response.success = False
             response.message = f'Error: {str(e)}'
@@ -1092,6 +1094,7 @@ class OrchestratorNode(Node):
 
             user_ids = DataManager.whoami_huggingface(entry.endpoint, entry.token)
             if not user_ids:
+                self.get_logger().warning('HF user lookup timed out')
                 response.user_id_list = []
                 response.success = False
                 response.message = (
@@ -1105,7 +1108,7 @@ class OrchestratorNode(Node):
                 f'Resolved {len(user_ids)} user id(s) for {entry.endpoint}'
             )
         except Exception as e:
-            self.get_logger().error(f'Error in get_hf_user_callback: {str(e)}')
+            self.get_logger().error(f'HF user lookup failed: {type(e).__name__}')
             response.user_id_list = []
             response.success = False
             response.message = f'Error: {str(e)}'
@@ -1150,7 +1153,7 @@ class OrchestratorNode(Node):
                 f'Active endpoint set to {endpoint or "<none>"}'
             )
         except Exception as e:
-            self.get_logger().error(f'Error in select_hf_endpoint_callback: {str(e)}')
+            self.get_logger().error(f'HF endpoint selection failed: {type(e).__name__}')
             response.success = False
             response.message = f'Error: {str(e)}'
         return response
@@ -1936,13 +1939,24 @@ class OrchestratorNode(Node):
             lock = self._conversion_command_lock
         else:
             lock = self._inference_command_lock if inference_command else self._recording_command_lock
+        failed = False
         try:
             with self._command_scope(lock, blocking=False):
-                return self._dispatch_user_interaction(request, response)
+                response = self._dispatch_user_interaction(request, response)
         except ValueError as exc:
             response.success = False
             response.message = str(exc)
-            return response
+        except RuntimeError as exc:
+            failed = True
+            response.success = False
+            response.message = str(exc)
+        if failed or (not response.success and request.command != req.GET_INFERENCE_STATUS):
+            name = next((key for key in dir(req)
+                         if key.isupper() and getattr(req, key) == request.command), request.command)
+            log = self.get_logger().error if failed else self.get_logger().warning
+            outcome = 'failed' if failed else 'rejected'
+            log(f'SendCommand.{name} {outcome}: {redact_credentials(response.message)}')
+        return response
 
     def _dispatch_user_interaction(self, request, response):
         """
@@ -2455,8 +2469,12 @@ class OrchestratorNode(Node):
                                             InferenceStatus.INFERENCING
                                         )
                         except Exception as e:
+                            model_context = (
+                                f'worker={service_prefix!r} policy_id={requested_policy_id!r} '
+                                f'model_path={model_path!r}'
+                            )
                             self.get_logger().error(
-                                f'Async LOAD/START error: {e}\n{traceback.format_exc()}'
+                                f'Async LOAD/START error: {e} | {model_context}\n{traceback.format_exc()}'
                             )
                             try:
                                 with self._state_lock:
@@ -2472,8 +2490,10 @@ class OrchestratorNode(Node):
                                     expected_client=client,
                                     completion_error=str(e),
                                 )
-                            except Exception:
-                                pass
+                            except Exception as cleanup_error:
+                                self.get_logger().error(
+                                    f'Async LOAD/START error recovery failed: {cleanup_error!r} | {model_context}'
+                                )
 
                     threading.Thread(
                         target=_load_and_start,
@@ -2736,11 +2756,8 @@ class OrchestratorNode(Node):
                 response.message = 'Unsupported command'
 
 
-        except Exception as e:
-            self.get_logger().error(f'Error in user interaction: {str(e)}')
-            response.success = False
-            response.message = f'Error in user interaction: {str(e)}'
-            return response
+        except Exception as exc:
+            raise RuntimeError(f'Error in user interaction: {exc}') from exc
         return response
 
     def get_robot_types_callback(self, request, response):

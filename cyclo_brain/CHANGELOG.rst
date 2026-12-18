@@ -2,6 +2,16 @@
 Changelog for package cyclo_brain
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* Distinguished Worker description and policy loading failures, including missing replies, transport errors and rejected requests.
+* Logged why inference paused and whether automatic resume was pending, accepted or cancelled.
+* Contributors: Taehyeong Kim
+
+1.6.1 (2026-12-16)
+------------------
+* None
+
 1.6.0 (2026-12-15)
 ------------------
 * Pause model execution on teleop handoff and resume eligible sessions using fresh observations instead of queued actions.

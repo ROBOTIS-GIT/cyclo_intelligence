@@ -177,6 +177,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest \
+            cyclo_data/tests/hub \
             cyclo_data/tests/recorder/test_recording_service.py \
             cyclo_data/tests/recorder/test_node_shutdown.py \
             cyclo_data/tests/recorder/test_session_archive.py \

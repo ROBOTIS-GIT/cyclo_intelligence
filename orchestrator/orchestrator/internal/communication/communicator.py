@@ -97,7 +97,7 @@ class Communicator:
         self._mcap_topics = robot_schema.get_mcap_record_topics(robot_section)
 
         # Initialize DataEditor for dataset editing
-        self.data_editor = DataEditor()
+        self.data_editor = DataEditor(logger=node.get_logger())
 
         # Log topic information
         node.get_logger().info(f'Camera topics: {self.camera_topics}')

@@ -2,6 +2,16 @@
 Changelog for package orchestrator
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* Mirrored the main ROS launch console to daily files, including child process output and startup tracebacks. Masked common credentials in the file copy.
+* Added service call IDs, elapsed times and failure details for inference and recording. Reported gaps when file logging recovers without interrupting console output.
+* Contributors: Taehyeong Kim
+
+1.6.1 (2026-12-16)
+------------------
+* None
+
 1.6.0 (2026-12-15)
 ------------------
 * Route UI and leader recording commands to the prepared Record task independently of inference state.

@@ -2,6 +2,17 @@
 Changelog for package cyclo-ui
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* None
+
+1.6.1 (2026-12-16)
+------------------
+* Added a shared progress display for Hugging Face transfers in Data Tools and the model and dataset download dialogs.
+* Distinguished file and cache checks from active downloads and indicated when the total size was unavailable.
+* Restored the active transfer's repository and destination when opening another browser tab. Ignored late updates from cancelled or completed jobs.
+* Contributors: Seungwoo Lim, Taehyeong Kim
+
 1.6.0 (2026-12-15)
 ------------------
 * Combined the Record and Inference tabs in Record & Inference, with resizable camera and monitor panels, drag-to-reorder camera views, and local recording audio cues.

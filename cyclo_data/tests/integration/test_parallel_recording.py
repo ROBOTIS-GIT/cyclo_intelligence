@@ -4,6 +4,7 @@ CYCLO_PARALLEL_RECORDING_INTEGRATION=1 ROS_DOMAIN_ID=215
 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=1 pytest -s this_file
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,102 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize('repeat', range(3))
 @pytest.mark.parametrize('transition', ['save', 'save_restart', 'discard_restart', 'cancel_restart'])
 def test_independent_camera_and_mcap_writers(tmp_path, monkeypatch, first_to_stop, repeat, transition):
+    _run_capture(tmp_path, monkeypatch, first_to_stop, transition)
+
+
+@pytest.mark.parametrize('transition', ['retry_save', 'discard_failed_save'])
+def test_manual_metadata_failure_with_live_writers(tmp_path, monkeypatch, transition):
+    _run_capture(tmp_path, monkeypatch, False, transition)
+
+
+def _file_hashes(root, *, exclude=()):
+    result = {}
+    for path in root.rglob('*'):
+        if path.is_file() and path.name not in exclude:
+            with path.open('rb') as stream:
+                result[path.relative_to(root)] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    assert result, root
+    return result
+
+
+def _decode_frames(path, size):
+    import cv2
+    width, height = size
+    cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
+    try:
+        assert cap.isOpened(), path
+        frames = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                return frames
+            assert frame.shape[:2] == (height, width)
+            frames += 1
+    finally:
+        cap.release()
+
+
+def _recover_manual_save(services, command, publish, wait, cameras, retry, expected):
+    from cyclo_data.reader.bag_reader import BagReader
+    from interfaces.srv import RecordingCommand
+    Req = RecordingCommand.Request
+    manager = services[0]._data_manager
+    prior = Path(manager._save_rosbag_path) / '0'
+    wait(lambda: manager._read_episode_info(prior).get('transcoding_status') == 'done')
+    prior_hashes = _file_hashes(prior)
+
+    segment = Path(manager.get_save_rosbag_path())
+    manifest = segment / 'episode_info.json'
+    manifest.mkdir()  # Real atomic rename fails, only for this temporary segment.
+    failed_id = str(uuid.uuid4())
+    failure = command(False, Req.STOP_SEGMENT, success=False, request_id=failed_id)
+    assert str(manifest) in failure.message
+    manifest.rmdir()
+    assert manager.is_recording() and manager.get_current_full_episode_index() == 1
+
+    def payload():
+        return _file_hashes(segment, exclude=('episode_info.json.tmp', 'episode_info.json'))
+
+    hashes = payload()
+    mcap, = segment.glob('*.mcap')
+    reader = BagReader(segment)
+    assert reader.open()
+    try:
+        assert [msg.position[0] for _, msg, _ in reader.read_messages(['/parallel_test/joints'])] == expected
+    finally:
+        reader.close()
+    for cam, size in cameras.items():
+        assert _decode_frames(segment / 'videos' / f'{cam}.mjpeg.tmp', size) == len(expected)
+    publish(4)  # Only inference should capture these frames, even though manual Save is pending.
+    replay = command(False, Req.STOP_SEGMENT, success=False, request_id=failed_id)
+    assert replay.message == failure.message and not manifest.exists()
+    assert payload() == hashes
+
+    if retry:
+        command(False, Req.STOP_SEGMENT)
+        stats = json.loads(manifest.read_text())['video_stats']
+        assert {cam: stat['frames_written'] for cam, stat in stats.items()} == dict.fromkeys(cameras, len(expected))
+        assert payload() == hashes
+        command(False, Req.FINISH_EPISODE)
+        wait(lambda: not services[0]._finish_episode_in_progress())
+        archived = prior.parent / '1' / '1_0.mcap'
+        with archived.open('rb') as stream:
+            assert hashlib.file_digest(stream, 'sha256').hexdigest() == hashes[mcap.relative_to(segment)]
+        next_index = 2
+    else:
+        command(False, Req.DISCARD_EPISODE)
+        assert not segment.exists()
+        next_index = 1
+    assert not manager.is_recording() and manager.get_current_full_episode_index() == next_index
+    assert services[1]._data_manager.is_recording()
+    command(False, Req.START_SEGMENT)
+    assert manager.get_current_full_episode_index() == next_index
+    publish(3)
+    command(False, Req.FINISH)
+    assert _file_hashes(prior) == prior_hashes
+
+
+def _run_capture(tmp_path, monkeypatch, first_to_stop, transition):
     import cv2
     import numpy as np
     import pyarrow.parquet as pq
@@ -103,10 +200,10 @@ def test_independent_camera_and_mcap_writers(tmp_path, monkeypatch, first_to_sto
                 assert time.monotonic() < end, 'Timed out waiting for recording pipeline'
                 time.sleep(0.02)
 
-        def command(inferred, code):
+        def command(inferred, code, *, success=True, request_id=None):
             request = Req()
             request.command = code
-            request.request_id = str(uuid.uuid4())
+            request.request_id = request_id or str(uuid.uuid4())
             request.robot_type = 'omy_f3m'
             request.task_info.task_type = 'record'
             request.task_info.task_num = 'dual'
@@ -119,7 +216,7 @@ def test_independent_camera_and_mcap_writers(tmp_path, monkeypatch, first_to_sto
             future.add_done_callback(lambda _: done.set())
             assert done.wait(40)
             result = future.result()
-            assert result is not None and result.success, result
+            assert result is not None and result.success == success, result
             return result
 
         for inferred in (False, True):
@@ -177,11 +274,18 @@ def test_independent_camera_and_mcap_writers(tmp_path, monkeypatch, first_to_sto
         if transition != 'save':
             command(first_to_stop, Req.START_SEGMENT)
         publish(9)
-        if transition != 'save':
+        if transition in ('retry_save', 'discard_failed_save'):
+            retry = transition == 'retry_save'
+            candidate = list(range(20, 29))
+            _recover_manual_save(services, command, publish, wait, cameras, retry, candidate)
+            if retry:
+                expected_episodes[False].append(candidate)
+            expected_episodes[False].append(list(range(33, 36)))
+        elif transition != 'save':
             command(first_to_stop, Req.FINISH)
             expected_episodes[first_to_stop].append(list(range(20, 29)))
         command(not first_to_stop, Req.FINISH)
-        expected_episodes[not first_to_stop].append(list(range(8, 29)))
+        expected_episodes[not first_to_stop].append(list(range(8, len(published))))
         for service in services:
             thread = service._finish_episode_thread
             if thread:
@@ -208,15 +312,7 @@ def test_independent_camera_and_mcap_writers(tmp_path, monkeypatch, first_to_sto
                 assert table['header_stamp_ns'].to_pylist() == [published_stamps[i] for i in expected]
                 timelines.setdefault((inferred, key), {}).update(dict(zip(expected, zip(
                     table['header_stamp_ns'].to_pylist(), table['recv_ns'].to_pylist()))))
-                cap = cv2.VideoCapture(str(next(directory.rglob(f'{key}.mp4'))), cv2.CAP_FFMPEG)
-                frames = 0
-                while True:
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    assert frame.shape[:2] == (height, width)
-                    frames += 1
-                cap.release()
+                frames = _decode_frames(next(directory.rglob(f'{key}.mp4')), (width, height))
                 assert frames == len(expected)
                 info = yaml.safe_load((directory / 'camera_info' / f'{key}.yaml').read_text())
                 assert (info['width'], info['height'], info['k'][0]) == (width, height, 500.)

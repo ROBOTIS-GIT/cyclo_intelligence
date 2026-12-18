@@ -2,6 +2,20 @@
 Changelog for package cyclo_data
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.6.2 (2026-12-16)
+------------------
+* Linked recording commands to their results and background video conversion by request ID. Added per-camera received, written, metadata and dropped frame counts.
+* Reported failed segment metadata writes instead of confirming a save. Retries keep the original video statistics.
+* Logged conversion and Hugging Face transfer results by job ID without copying raw Hub CLI output into the log.
+* Contributors: Taehyeong Kim
+
+1.6.1 (2026-12-16)
+------------------
+* Estimated Hugging Face download progress from the selected snapshot, including files already in the local cache. Kept downloads available when the Hub could not report the total size.
+* Tracked model and dataset uploads and downloads by job ID so retries do not reuse progress from a previous transfer.
+* Serialized transfer requests, status checks and cancellation for the shared Hub worker.
+* Contributors: Seungwoo Lim, Taehyeong Kim
+
 1.6.0 (2026-12-15)
 ------------------
 * Track recording command receipts separately from archive completion and guard against discarding the wrong episode.

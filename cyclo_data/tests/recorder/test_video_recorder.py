@@ -7,7 +7,6 @@ from queue import Empty, Queue
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import types
 
@@ -15,46 +14,28 @@ import pytest
 import pyarrow  # noqa: F401
 import pyarrow.parquet  # noqa: F401
 
-
-for mod_name in [
-    "rclpy",
-    "rclpy.callback_groups",
-    "rclpy.node",
-    "rclpy.qos",
-    "sensor_msgs",
-    "sensor_msgs.msg",
-]:
-    if mod_name not in sys.modules:
-        sys.modules[mod_name] = types.ModuleType(mod_name)
+from _recorder_imports import isolated_imports
 
 
-sys.modules["rclpy.callback_groups"].CallbackGroup = object
-sys.modules["rclpy.callback_groups"].ReentrantCallbackGroup = object
-sys.modules["rclpy.node"].Node = object
-sys.modules["rclpy.qos"].DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
-sys.modules["rclpy.qos"].HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
-sys.modules["rclpy.qos"].ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1)
+with isolated_imports() as (stub, load):
+    stub("rclpy.callback_groups", CallbackGroup=object, ReentrantCallbackGroup=object)
+    stub("rclpy.node", Node=object)
+    stub("rclpy.qos", QoSProfile=types.SimpleNamespace,
+         DurabilityPolicy=types.SimpleNamespace(VOLATILE=1),
+         HistoryPolicy=types.SimpleNamespace(KEEP_LAST=1),
+         ReliabilityPolicy=types.SimpleNamespace(BEST_EFFORT=1))
+    stub("sensor_msgs.msg", CompressedImage=object)
+    video_recorder_module = load("cyclo_data.recorder.video_recorder")
+    camera_module = load("cyclo_data.recorder.camera_source")
 
-
-class _QoSProfile:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-
-sys.modules["rclpy.qos"].QoSProfile = _QoSProfile
-sys.modules["sensor_msgs.msg"].CompressedImage = object
-
-from cyclo_data.recorder.video_recorder import (  # noqa: E402
-    _DEFAULT_QUEUE_MAX,
-    _CameraStream,
-    _JPEG_SENTINEL,
-    _JPEG_SOI,
-    _resolve_diagnostics_enabled,
-    _resolve_diagnostics_mode,
-    _resolve_queue_max,
-    VideoRecorder,
-)
-import cyclo_data.recorder.video_recorder as video_recorder_module  # noqa: E402
+VideoRecorder = video_recorder_module.VideoRecorder
+_CameraStream = video_recorder_module._CameraStream
+_DEFAULT_QUEUE_MAX = video_recorder_module._DEFAULT_QUEUE_MAX
+_JPEG_SENTINEL = video_recorder_module._JPEG_SENTINEL
+_JPEG_SOI = video_recorder_module._JPEG_SOI
+_resolve_diagnostics_enabled = video_recorder_module._resolve_diagnostics_enabled
+_resolve_diagnostics_mode = video_recorder_module._resolve_diagnostics_mode
+_resolve_queue_max = video_recorder_module._resolve_queue_max
 
 
 class _Logger:
@@ -178,11 +159,10 @@ def test_queue_max_default_env_override_and_invalid(monkeypatch):
 
 
 def _shared_camera_recorders():
-    from cyclo_data.recorder.camera_source import CameraSource
     from unittest.mock import Mock
     node = Mock()
     node.get_clock.return_value.now.return_value.nanoseconds = 1000
-    source = CameraSource(node)
+    source = camera_module.CameraSource(node)
     recorders, streams = [], []
     for _ in range(2):
         stream = _CameraStream(name='camera', topic='/camera', queue=Queue())
@@ -231,11 +211,10 @@ def test_shared_camera_copies_once_and_releases_only_last_subscription():
 
 
 def test_shared_frame_before_new_episode_is_not_admitted():
-    from cyclo_data.recorder.camera_source import CameraFrame
     _, _, recorders, streams = _shared_camera_recorders()
     message = types.SimpleNamespace(header=types.SimpleNamespace(
         stamp=types.SimpleNamespace(sec=0, nanosec=100)), data=b'\xff\xd8jpeg')
-    frame = CameraFrame(message, 1000, 10)
+    frame = camera_module.CameraFrame(message, 1000, 10)
     recorders[0]._recording_started_monotonic_ns = 20
     for recorder, stream in zip(recorders, streams):
         recorder._on_frame(stream, message, shared_frame=frame)
@@ -262,11 +241,10 @@ def test_shared_camera_surfaces_consumer_error_after_delivering_to_peer():
 
 
 def test_concurrent_camera_callbacks_preserve_common_delivery_order():
-    from cyclo_data.recorder.camera_source import CameraSource
     from unittest.mock import Mock
     from concurrent.futures import ThreadPoolExecutor
     node = Mock()
-    source = CameraSource(node)
+    source = camera_module.CameraSource(node)
     seen = [[], []]
     entered, release = threading.Event(), threading.Event()
     def first(frame):
@@ -438,6 +416,7 @@ def test_stop_episode_returns_before_raw_remux(tmp_path, monkeypatch):
     stream.raw_worker = _FakeWorker(events, "raw_worker")
     stream.metadata_worker = _FakeWorker(events, "metadata_worker")
     stream.writer = _FakeWriter(events)
+    stream.frames_received = 3
     stream.frames_written = 3
     stream.frames_metadata_written = 3
     stream.raw_path = tmp_path / "cam0.mjpeg.tmp"
@@ -457,10 +436,39 @@ def test_stop_episode_returns_before_raw_remux(tmp_path, monkeypatch):
     stats = recorder.stop_episode()
 
     assert stats["cam0"]["remux_status"] == "pending"
+    assert ("info", "Camera cam0 | received=3 written=3 metadata=3 dropped=0 remux=pending") in events
     assert raw_path.exists()
     assert not mp4_path.exists()
     text = stats_path.read_text(encoding="utf-8")
     assert '"remux_status": "pending"' in text
+
+
+def test_stop_reports_writer_error_without_losing_statistics():
+    stream = _CameraStream(name="cam0", topic="/cam0")
+    recorder, events = _recorder_with_stream(stream)
+    stream.frames_received = 7
+    stream.raw_write_error = "disk full"
+    stats = recorder.stop_episode()["cam0"]
+    assert stats["raw_write_error"] == "disk full"
+    assert any(level == "error" and msg.startswith("Camera cam0: raw_write_error=disk full")
+               for level, msg in events)
+
+
+@pytest.mark.parametrize("changes, reason", [
+    ({"frames_received": 0, "frames_written": 0, "frames_metadata_written": 0}, "no frames received"),
+    ({"frames_metadata_written": 2}, "frame counts differ"),
+    ({"pressure_warning_count": 4}, "queue pressure x4"),
+    ({"timestamp_warning_count": 2}, "timestamp skew x2"),
+])
+def test_camera_summary_surfaces_warnings_before_counters(changes, reason):
+    stream = _CameraStream(name="cam0", topic="/cam0")
+    recorder, events = _recorder_with_stream(stream)
+    stream.frames_received = stream.frames_written = stream.frames_metadata_written = 3
+    for field, value in changes.items():
+        setattr(stream, field, value)
+    recorder.stop_episode()
+    assert any(level == "warning" and msg.startswith(f"Camera cam0: {reason} | received=")
+               for level, msg in events)
 
 
 def test_no_drop_callback_enqueues_valid_frame_under_soft_pressure():
@@ -635,7 +643,7 @@ def test_video_worker_dispatches_to_raw_queue():
 @pytest.mark.parametrize("mode", ["off", "summary", "detailed"])
 def test_episode_preserves_frames_and_sidecars_across_diagnostics_modes(tmp_path, mode):
     stream = _CameraStream(name="cam0", topic="/cam0")
-    recorder, _ = _recorder_with_stream(stream)
+    recorder, events = _recorder_with_stream(stream)
     recorder._recording_active.clear()
     recorder._diagnostics_mode = mode
     recorder._diagnostics_enabled = mode == "detailed"
@@ -664,6 +672,8 @@ def test_episode_preserves_frames_and_sidecars_across_diagnostics_modes(tmp_path
     assert stats["frames_received"] == len(frames) + 1
     assert stats["frames_dropped_invalid"] == 1
     assert stats["frames_dropped_queue"] == 0
+    assert any(level == "warning" and "dropped=1" in msg and "invalid=1" in msg
+               for level, msg in events)
     assert (videos / "cam0.mjpeg.tmp").read_bytes() == b"".join(frames) + _JPEG_SENTINEL
     table = pyarrow.parquet.read_table(videos / "cam0_timestamps.parquet")
     assert table.to_pydict() == {

@@ -22,13 +22,72 @@ Unit tests for container service communication layer.
 Tests the ROS2 service based communication with Docker containers.
 """
 
+import os
 import unittest
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 class TestContainerServiceClient(unittest.TestCase):
     """Test ContainerServiceClient for container communication (inference + training)."""
+
+    def test_lifecycle_log_pairs_calls_without_logging_polls_or_instruction(self):
+        from orchestrator.internal.communication.container_service_client import (
+            ContainerServiceClient, ServiceResponse,
+        )
+
+        node = Mock()
+        client = ContainerServiceClient(node, service_prefix='/unit')
+        logger = node.get_logger()
+        client._call_service = Mock(return_value=ServiceResponse(
+            True, 'ok', {'runtime_state': 'loaded'}, ''))
+        client.inference_command(client.CMD_STATUS)
+        logger.info.assert_not_called()
+        client.inference_command(client.CMD_LOAD, model_path='/models/example',
+                                 policy_id='test:policy', task_instruction='private instruction')
+        request, reply = (call.args[0] for call in logger.info.call_args_list)
+        self.assertIn('Inference LOAD requested | worker=/unit', request)
+        self.assertIn('policy=test:policy model=/models/example', request)
+        self.assertRegex(request, r' call_id=[0-9a-f]{32}$')
+        self.assertEqual(request.split()[-1], reply.split()[-1])
+        self.assertTrue(reply.startswith('Inference LOAD acknowledged | worker=/unit'))
+        self.assertIn('state=loaded elapsed_ms=', reply)
+        self.assertNotIn('private instruction', request + reply)
+        client._call_service.return_value = ServiceResponse(False, 'timed out', {}, '')
+        client.inference_command(client.CMD_START)
+        self.assertIn('not confirmed: timed out', logger.warning.call_args.args[0])
+
+    def test_node_logger_receives_config_warning_and_transport_error(self):
+        from orchestrator.internal.communication.container_service_client import ContainerServiceClient
+
+        node = Mock()
+        with patch.dict(os.environ, {'INFERENCE_LOAD_TIMEOUT_SEC': 'invalid'}):
+            client = ContainerServiceClient(node, service_prefix='/unit', inference_only=True)
+        logger = node.get_logger()
+        logger.warning.assert_called_once_with(
+            "Invalid INFERENCE_LOAD_TIMEOUT_SEC='invalid'; using default 7200.0s")
+        self.assertEqual(client.load_timeout_sec, 7200.0)
+        self.assertTrue(client.connect())
+        node.create_client.return_value.call_async.side_effect = RuntimeError('transport unavailable')
+        result = client.inference_command(client.CMD_STATUS)
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, 'Service call failed: transport unavailable')
+        logger.error.assert_called_once_with(
+            'Service call to /policy/inference_command failed: prefix=/unit: transport unavailable')
+
+    def test_training_status_logs_transitions_but_delivers_every_update(self):
+        from orchestrator.training.zenoh_training_manager import ZenohTrainingManager
+
+        node = Mock()
+        manager = ZenohTrainingManager(node, service_prefix='/unit')
+        observer = Mock()
+        manager.set_status_callback(observer)
+        for status in ('training', 'error', 'error', 'training', 'idle', 'idle'):
+            manager._on_status_update({'status': status, 'step': 10})
+        self.assertEqual(observer.call_count, 6)
+        logger = node.get_logger()
+        logger.error.assert_called_once_with('Training failed: prefix=/unit step=10')
+        logger.info.assert_called_once_with('Training completed: prefix=/unit step=10')
 
     def test_action_steps_wire_preserves_omission_and_zero(self):
         from orchestrator.internal.communication.container_service_client import ContainerServiceClient
@@ -156,7 +215,9 @@ class TestContainerServiceClient(unittest.TestCase):
         )
 
         client = ContainerServiceClient(node=None, service_prefix="/groot")
-        result = client.connect()
+        with self.assertLogs(ContainerServiceClient.__module__, level='ERROR') as captured:
+            result = client.connect()
+        self.assertEqual(captured.records[0].getMessage(), 'No ROS2 node provided')
 
         self.assertFalse(result)
         self.assertFalse(client._connected)

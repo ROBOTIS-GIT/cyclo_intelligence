@@ -18,6 +18,76 @@ Nginx binds URDF and mesh directories directly; it need not traverse `/root`.
 Images still contain source and asset snapshots for standalone use without
 these mounts. Compose intentionally runs the host checkout, not that snapshot.
 
+## Incident Log
+
+Standard Compose bringup writes one file per **robot-local calendar day** to
+`docker/logs/YYYY-MM-DD.log` on the host. Each `cyclo_intelligence` launch
+appends a `Cyclo launch started` separator with its timestamp and PID, even
+after container replacement. The first message after midnight goes into the
+new day's file without a restart. From the repository root on the robot:
+
+```bash
+log="docker/logs/$(date +%F).log"
+sudo tail -F "$log"
+sudo grep -nF 'Cyclo launch started' "$log"
+sudo grep -E '^[^ ]+ [|] (WARN|ERROR|FATAL) +[|]|Traceback' "$log"
+sudo grep -F -- '<id>' "$log"
+```
+
+Run the first two commands again after midnight to follow the new file.
+Read left to right: **local time with UTC offset | level | source | event or failure reason | details**.
+Use `sudo less -S "$log"` to scan without wrapping long paths.
+Recognized ROS and Worker messages use the original severity and logger name.
+Unstructured output is marked `STDOUT` or `STDERR` with the process name;
+`STDERR` alone does not mean the operation failed.
+
+Copy an ID from a matching line into the last command to trace a single operation:
+
+- Recording: `request_id` links a command to its result. The service distinguishes
+  manual and inference recording. `STOP_SEGMENT saved` is a subtask save;
+  `Archived episode=` confirms the final archive, not completion of video transcoding.
+  Each camera summary compares received, written, metadata and dropped frame
+  counts. For `remux=pending`, match the archive path and `request_id` to
+  `Transcode done` or the failure. Recovery after restart uses the path
+  and `recovery=true` instead of inventing a new recording request.
+  With diagnostics enabled, look for `*_recorder_stats.json` in `videos/`
+  before archiving and in `videos/<segment>/` after archiving.
+- Inference: `call_id` links one lifecycle call to its Worker, returned state
+  and elapsed time. Clear is `UNLOAD`. A timeout does not prove the command failed.
+  `Inference paused` records control changes and whether automatic resume
+  is pending or cancelled. A Runtime readiness timeout is logged before shutdown.
+- Conversion and Hub transfers: `job_id` links the queued request to its
+  result. README or tag creation can trigger a warning without failing the
+  upload. Local Hub cancellation does not guarantee remote rollback.
+
+The file mirrors the main ROS launch console, including child stdout/stderr.
+It captures node errors and Python tracebacks before a child can publish to
+`/rosout`. It does not subscribe to other robots' ROS topics. Worker container
+internals, independent debug launches, s6 initialization and failures before
+the main launch description loads still have their own logs.
+
+The default retention is **14 calendar days including today**. Before the
+first write on launch and each new day, Cyclo removes expired regular
+`YYYY-MM-DD.log` files in this directory. A failed cleanup is retried on
+the next write after 60 seconds. If the clock jumps forward by more than a
+day beyond elapsed time within a launch, cleanup is deferred to protect
+recent logs. Check the robot clock before restarting. Legacy
+`operations.log*` files are untouched.
+Set `CYCLO_OPERATIONS_LOG_RETENTION_DAYS` to a positive integer before
+recreating the container to override retention. Invalid values disable
+cleanup, not logging. Retention limits age, not bytes; repeated errors can
+increase disk usage. Check actual usage with `sudo du -sh docker/logs`.
+
+Treat logs as private: they can contain task inputs, paths or third-party
+output. Long lines are truncated only in this copy. If the log directory
+is unavailable, the disk is full or the lock is busy, the original console
+continues. The mirror warns once per outage and retries on subsequent
+messages. `Incident log recovered | missed=N` counts events that could not
+be fully written; their contents are not buffered or replayed. Check the
+original launch console for that interval. For standalone launch, set
+`CYCLO_OPERATIONS_LOG_DIR` to a dedicated local directory instead of a file.
+When unset, launch logging is unchanged.
+
 ## First Application
 
 ### Model Worker Images
@@ -89,6 +159,22 @@ git -C cyclo_brain/policy/groot/Isaac-GR00T submodule update --init --recursive 
 Follow upstream's separate evaluation setup and review the benchmark code and
 asset licenses. An inference worker image is not a simulator evaluation image.
 Source selection does not change model-weight or third-party license terms.
+
+### Upgrading from 1.6.1 to 1.6.2
+
+Stop active work and recreate the Cyclo core container with the updated
+Compose file. Use the matching core image or run `./docker/container.sh start --build`.
+Restarting the old container alone does not add the [incident log](#incident-log)
+mount. Existing model Worker images and ROS message definitions are unchanged.
+
+### Upgrading from 1.6.0 to 1.6.1
+
+Finish any active transfers or recordings and stop inference before updating.
+Use the matching core image or run `./docker/container.sh start --build` to
+rebuild the UI, `cyclo_data` and generated ROS interfaces together. A UI-only
+build does not add the new `/huggingface/transfer_progress` topic or update
+the Hub file-locking dependency. Existing 1.6.0 model Workers do not need a
+rebuild for this change.
 
 ### Upgrading from 1.5.1 to 1.6.0
 

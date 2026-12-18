@@ -3,33 +3,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import sys
 import threading
 import pytest
 
 import yaml
 
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
-sys.path.insert(0, str(_REPO_ROOT / "orchestrator"))
-import cyclo_data  # noqa: E402
-import cyclo_data.converter  # noqa: E402
-import cyclo_data.hub  # noqa: E402
-
-
-def _stub_module(name: str, **attrs) -> None:
-    if name in sys.modules:
-        return
-    parts = name.split(".")
-    for idx in range(1, len(parts)):
-        parent = ".".join(parts[:idx])
-        sys.modules.setdefault(parent, ModuleType(parent))
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    sys.modules[name] = module
+from _recorder_imports import isolated_imports
 
 
 class _Dummy:
@@ -37,16 +18,13 @@ class _Dummy:
         pass
 
 
-_stub_module("huggingface_hub", HfApi=_Dummy)
-_stub_module("interfaces.msg", RecordingStatus=_Dummy)
-_stub_module(
-    "cyclo_data.hub.progress_tracker",
-    HuggingFaceLogCapture=_Dummy,
-    HuggingFaceProgressTqdm=_Dummy,
-)
-_stub_module("psutil", cpu_percent=lambda interval=None: 0.0)
-
-from cyclo_data.recorder.session_manager import DataManager  # noqa: E402
+with isolated_imports() as (stub, load):
+    stub("huggingface_hub", HfApi=_Dummy)
+    stub("interfaces.msg", RecordingStatus=_Dummy)
+    stub("cyclo_data.hub.progress_tracker", HuggingFaceLogCapture=_Dummy)
+    session_manager = load("cyclo_data.recorder.session_manager")
+    DataManager = session_manager.DataManager
+    api_worker = load("cyclo_data.hub.api_worker")
 
 
 class _VanishingPath:
@@ -75,9 +53,9 @@ def _make_manager(root: Path, *, subtask_total: int = 2) -> DataManager:
 
 
 def test_inference_save_repo_name_uses_model_metadata(monkeypatch, tmp_path):
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
     monkeypatch.setattr(
-        "cyclo_data.recorder.session_manager.time.strftime",
+        session_manager.time, "strftime",
         lambda fmt, tm: "260622_1214",
     )
     task_info = SimpleNamespace(task_num="", task_name="", task_type="inference",
@@ -92,9 +70,9 @@ def test_inference_save_repo_name_uses_model_metadata(monkeypatch, tmp_path):
 
 
 def test_inference_save_repo_name_avoids_existing_timestamp(monkeypatch, tmp_path):
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
     monkeypatch.setattr(
-        "cyclo_data.recorder.session_manager.time.strftime",
+        session_manager.time, "strftime",
         lambda fmt, tm: "260622_1214",
     )
     (tmp_path / "260622_1214_Peanut_Model").mkdir()
@@ -137,8 +115,8 @@ def test_linked_recording_folder_uses_record_task_without_mutating_metadata(tmp_
 def test_only_record_sessions_search_for_resumable_subtasks(monkeypatch, tmp_path, task_type):
     from unittest.mock import Mock
 
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.CPUChecker', _Dummy)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'CPUChecker', _Dummy)
     monkeypatch.setattr(DataManager, '_find_next_episode_number', lambda self, entries: 9)
     resume = Mock(return_value=(3, 0))
     monkeypatch.setattr(DataManager, '_find_next_subtask_position', resume)
@@ -162,8 +140,8 @@ def test_converter_is_optional_and_initialized_once_per_session(tmp_path, monkey
 
     module = 'cyclo_data.converter.orchestrator'
     monkeypatch.setitem(sys.modules, module, None)
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.RECORDING_ROOT', tmp_path)
-    monkeypatch.setattr('cyclo_data.recorder.session_manager.CPUChecker', _Dummy)
+    monkeypatch.setattr(session_manager, 'RECORDING_ROOT', tmp_path)
+    monkeypatch.setattr(session_manager, 'CPUChecker', _Dummy)
     info = SimpleNamespace(task_type='record', task_num='1', task_name='test',
                            task_instruction=['pick'], subtask_instruction=[])
     manager = DataManager(tmp_path, 'test_robot', info)
@@ -831,3 +809,94 @@ def test_archive_writes_korean_subtask_instruction_as_utf8(tmp_path):
     raw = (out / "episode_info.json").read_text(encoding="utf-8")
     assert "\ud654\uc7a5\ud488 \uc9d1\uae30" in raw
     assert "\\ud654" not in raw
+
+
+@pytest.mark.parametrize('operation', ['download', 'upload'])
+def test_hf_worker_discards_late_progress_on_retry(monkeypatch, operation):
+    from queue import Queue
+
+    worker = api_worker.HfApiWorker()
+    monkeypatch.setattr(worker, 'is_alive', lambda: True)
+    worker.input_queue = Queue()
+    worker.output_queue = Queue()
+    worker.progress_queue = Queue()
+    request = {'mode': operation, 'repo_id': 'owner/model', 'repo_type': 'model',
+               'local_dir': '/workspace/model/rldx/custom', 'token': 'do-not-publish'}
+    assert worker.send_request(request)
+    job_id = worker.input_queue.get_nowait()['request_id']
+    assert job_id and job_id == worker.job_id
+    old = api_worker._TaskProgressQueue(worker.progress_queue, job_id)
+    if operation == 'download':
+        old.put_nowait({'message': 'Checking files and local cache...'})
+        assert worker.check_task_status()['message'] == 'Checking files and local cache...'
+    old.put_nowait({'percentage': 75.0, 'transferred_bytes': 75, 'total_bytes': 100})
+    running = worker.check_task_status()
+    assert running['job_id'] == job_id
+    assert running['repo_type'] == 'model'
+    assert running['local_path'] == request['local_dir']
+    assert request['token'] not in str(running)
+    assert running['progress']['percentage'] == 75
+    assert not running['message']
+    worker.output_queue.put_nowait(('success', 'done'))
+    finished = worker.check_task_status()
+    assert finished['job_id'] == job_id
+    assert finished['progress']['percentage'] == 100
+    assert worker.check_task_status()['job_id'] == ''
+    assert worker.send_request(request)
+    assert worker.job_id and worker.job_id != job_id
+    old.put_nowait({'percentage': 90.0})
+    assert worker.check_task_status()['progress']['percentage'] == 0
+    monkeypatch.setattr(worker, 'is_alive', lambda: False)
+    failed = worker.check_task_status()
+    assert failed['job_id'] == worker.job_id
+    assert failed['status'] == 'Failed'
+    assert failed['local_path'] == request['local_dir']
+
+
+@pytest.mark.parametrize('repo_type', ['model', 'dataset'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_upload_api_and_progress(monkeypatch, tmp_path, repo_type, legacy):
+    from queue import Queue
+    from unittest.mock import Mock
+
+    method = 'upload_large_folder' if legacy else 'upload_folder'
+    api = Mock(spec=['whoami', 'create_repo', 'create_tag', method])
+    api.whoami.return_value = {'name': 'owner'}
+    monkeypatch.setattr(session_manager, 'HfApi', lambda **kwargs: api)
+    updates = Queue()
+    monkeypatch.setattr(DataManager, '_progress_queue', updates)
+    (tmp_path / 'README.md').write_text('hello')
+    (tmp_path / 'weights').write_bytes(b'x' * 995)
+    assert DataManager.upload_huggingface_repo('owner/test', repo_type, tmp_path)
+    assert updates.get_nowait()['total_bytes'] == 1000
+    extra = {'print_report': True, 'print_report_every': 1} if legacy else {}
+    getattr(api, method).assert_called_once_with(
+        repo_id='owner/test', repo_type=repo_type, folder_path=tmp_path, **extra)
+    assert api.create_tag.called == (repo_type == 'dataset')
+
+
+def test_download_cli_initializes_terminal_size_when_tracking(tmp_path, monkeypatch):
+    from subprocess import Popen
+    from termios import tcgetwinsize
+    from unittest.mock import Mock, patch
+
+    from cyclo_data.hub.transfer_progress import TransferProgress
+
+    tracker = Mock(revision='1' * 40)
+    monkeypatch.setattr(DataManager, '_progress_queue', object())
+    child = Mock(spec=Popen)
+    child.poll.return_value = child.wait.return_value = 0
+
+    def launch(command, *, stdout, **kwargs):
+        assert command[-2:] == ['--revision', tracker.revision]
+        assert all(tcgetwinsize(stdout))
+        return child
+
+    with (
+        patch.object(TransferProgress, 'for_download', return_value=tracker),
+        patch('subprocess.Popen', side_effect=launch) as start,
+    ):
+        result = DataManager.download_huggingface_repo('owner/repo', local_dir=tmp_path)
+
+    assert result == str(tmp_path / 'owner/repo')
+    start.assert_called_once()

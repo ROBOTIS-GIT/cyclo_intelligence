@@ -45,7 +45,8 @@ class CycloDataNode(Node):
         # Callback groups:
         #   state  — recording command dispatch (mutually exclusive; owns
         #            the session state machine that Part C migrates).
-        #   io     — conversion / HF / edit (reentrant; long-running I/O
+        #   hub    — its own exclusive group for one transfer at a time.
+        #   io     — conversion / edit (reentrant; long-running I/O
         #            jobs that must not block each other).
         self.state_callback_group = MutuallyExclusiveCallbackGroup()
         self.io_callback_group = ReentrantCallbackGroup()
@@ -97,6 +98,7 @@ def main(args=None):
         shutdown_signal = signum
 
     def spin():
+        spin_failed = False
         try:
             while not stop_spinning.is_set() and rclpy.ok():
                 try:
@@ -104,8 +106,10 @@ def main(args=None):
                 except (KeyboardInterrupt, ExternalShutdownException):
                     shutdown_requested.set()
                 except Exception as exc:
-                    if not errors:
+                    if not spin_failed:
+                        spin_failed = True
                         errors.append(exc)
+                        node.get_logger().error(f'Executor callback or spin failed: {exc!r}')
                     shutdown_requested.set()
                     # Keep delivering STOP responses after a callback failure,
                     # without busy-looping if the executor itself is broken.
@@ -132,15 +136,22 @@ def main(args=None):
             if node is not None:
                 # RecordingService serializes against in-flight commands. Its
                 # bounded STOP can still receive callbacks on the live executor.
-                for service in (node._recording, node._inference_recording, node._hub, node._conversion):
+                for name, service in (
+                    ('manual recording', node._recording),
+                    ('inference recording', node._inference_recording),
+                    ('hub', node._hub),
+                    ('conversion', node._conversion),
+                ):
                     try:
                         service.shutdown()
                     except Exception as exc:
                         errors.append(exc)
+                        node.get_logger().error(f'Shutdown failed for {name}: {exc!r}')
                 try:
                     node._transcoder.shutdown(wait=False)
                 except Exception as exc:
                     errors.append(exc)
+                    node.get_logger().error(f'Shutdown failed for transcoder: {exc!r}')
             stop_spinning.set()
             if spin_thread_started:
                 spin_thread.join()

@@ -33,6 +33,8 @@ Session-state boundary (REVIEW §9.3):
 import shutil
 import threading
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -40,6 +42,7 @@ from cyclo_data.recorder.camera_info_snapshot import CameraInfoSnapshot
 from cyclo_data.recorder.camera_source import CameraSource
 from cyclo_data.recorder.rosbag_control import RosbagControl
 from cyclo_data.recorder.session_manager import DataManager
+from cyclo_data.recorder.recording_log import recording_message, recording_request
 from cyclo_data.recorder.transcoder import TranscodeWorker
 from cyclo_data.recorder.video_recorder import VideoRecorder
 from orchestrator.internal.device_manager.cpu_checker import CPUChecker
@@ -120,6 +123,7 @@ class RecordingService:
         self._last_image_topics: dict = {}
         self._last_camera_info_topics: dict = {}
         self._last_video_stats: dict = {}
+        self._writers_stopped = False
         self._last_camera_info_files: dict = {}
         self._last_camera_rotations: dict = {}
         # rosbag_recorder's `prepare` always destroys + recreates its
@@ -235,8 +239,8 @@ class RecordingService:
             if thread is not None and thread.is_alive():
                 return False
             thread = threading.Thread(
-                target=self._finish_episode_worker,
-                args=(data_manager, getattr(self, '_active_request_id', '')),
+                target=copy_context().run,
+                args=(self._finish_episode_worker, data_manager, getattr(self, '_active_request_id', '')),
                 name='cyclo_finish_episode',
                 daemon=True,
             )
@@ -271,7 +275,7 @@ class RecordingService:
             if request_id:
                 self._receipts.archive(request_id, 'failed')
             self._node.get_logger().error(
-                f'FINISH_EPISODE archive failed: {exc!r}')
+                recording_message(f'FINISH_EPISODE archive failed: {exc!r}'))
             self._publish_umbrella_status(
                 DataOperationStatus.FAILED,
                 'FINISH_EPISODE',
@@ -376,6 +380,7 @@ class RecordingService:
             save_root_path=self.DEFAULT_SAVE_ROOT_PATH,
             robot_type=robot_type,
             task_info=task_info,
+            logger=self._node.get_logger(),
         )
         with self._session_lock:
             self._data_manager = candidate
@@ -468,6 +473,19 @@ class RecordingService:
     # Top-level dispatch
     # ------------------------------------------------------------------
 
+    def _reject(self, request, response, message):
+        response.success = False
+        response.message = message
+        command = getattr(request, 'command', None)
+        name = _COMMAND_NAMES.get(command, command)
+        # Only the receipt lookup populates the response with a validated UUID.
+        request_id = getattr(response, 'request_id', '')
+        detail = f'RecordingCommand.{name} rejected: {message} | service={self.SERVICE_NAME}'
+        if request_id:
+            detail += f' request_id={request_id}'
+        self._node.get_logger().warning(detail)
+        return response
+
     def _callback(self, request, response):
         request_id = getattr(request, 'request_id', '')
         if request_id:
@@ -477,21 +495,25 @@ class RecordingService:
                 self._receipts.validate(request_id)
                 known = self._receipts.lookup(request_id, response, request)
                 if known.command_state != 'unknown':
+                    if known.command_state == 'rejected':
+                        return self._reject(request, known, known.message)
                     return known
                 if not self._command_lock.acquire(blocking=False):
-                    response.success = False
                     response.command_state = 'rejected'
-                    response.message = 'Recording command or dataset edit in progress; retry shortly'
-                    return response
+                    return self._reject(
+                        request, response, 'Recording command or dataset edit in progress; retry shortly')
                 try:
                     if not self._receipts.reserve(request):
                         return self._receipts.lookup(request_id, response, request)
                     self._active_request_id = request_id
                     try:
-                        result = self._dispatch(request, response)
+                        with recording_request(request_id):
+                            result = self._dispatch(request, response)
                     except Exception as exc:
                         response.success = False
                         response.message = f'Recording command failed: {exc}'
+                        self._node.get_logger().error(
+                            f'{response.message} | service={self.SERVICE_NAME} request_id={request_id}')
                         result = response
                     self._receipts.complete(request_id, result)
                     return self._receipts.lookup(request_id, response)
@@ -499,30 +521,23 @@ class RecordingService:
                     self._active_request_id = ''
                     self._command_lock.release()
             except (ValueError, AttributeError) as exc:
-                response.success = False
                 response.command_state = 'rejected'
-                response.message = str(exc)
-                return response
+                return self._reject(request, response, str(exc))
         with self._command_lock:
             return self._dispatch(request, response)
 
     def _dispatch(self, request, response):
         if getattr(self, '_shutting_down', False):
-            response.success = False
-            response.message = 'Recording shutdown in progress'
-            return response
+            return self._reject(request, response, 'Recording shutdown in progress')
         command_name = _COMMAND_NAMES.get(request.command)
         if command_name is None:
-            response.success = False
-            response.message = f'Unknown recording command: {request.command}'
-            self._node.get_logger().warn(response.message)
-            return response
+            return self._reject(request, response, f'Unknown recording command: {request.command}')
 
         task_num = request.task_info.task_num or '<unset>'
-        self._node.get_logger().info(
-            f'RecordingCommand.{command_name} received '
-            f'(task_num={task_num}, robot_type={request.robot_type or "<unset>"}, '
-            f'segment_index={int(getattr(request, "segment_index", 0) or 0)})')
+        self._node.get_logger().info(recording_message(
+            f'RecordingCommand.{command_name} received | service={self.SERVICE_NAME} '
+            f'task_num={task_num} robot_type={request.robot_type or "<unset>"} '
+            f'segment_index={int(getattr(request, "segment_index", 0) or 0)}'))
 
         cmd = request.command
         Req = RecordingCommand.Request
@@ -564,12 +579,10 @@ class RecordingService:
                 return self._do_resume(request, response)
 
             # Shouldn't reach here — command_name gate catches unknowns.
-            response.success = False
-            response.message = f'No dispatch for {command_name}'
-            return response
+            return self._reject(request, response, f'No dispatch for {command_name}')
         except Exception as exc:  # noqa: BLE001
             self._node.get_logger().error(
-                f'RecordingCommand.{command_name} raised: {exc}')
+                recording_message(f'RecordingCommand.{command_name} raised: {exc}'))
             response.success = False
             response.message = f'{command_name} failed: {exc}'
             self._publish_umbrella_status(
@@ -583,9 +596,7 @@ class RecordingService:
     def _do_refresh_topics(self, request, response):
         topics = list(request.topics or [])
         if not topics:
-            response.success = False
-            response.message = 'REFRESH_TOPICS requires non-empty topics[]'
-            return response
+            return self._reject(request, response, 'REFRESH_TOPICS requires non-empty topics[]')
         with self._session_lock:
             manager = self._data_manager
             if manager is not None and manager.is_recording():
@@ -593,11 +604,10 @@ class RecordingService:
                     (not request.robot_type or request.robot_type == self._robot_type)
                     and tuple(sorted(topics)) == self._last_prepared_topics
                 )
-                response.success = unchanged
-                response.message = (
-                    'Recording topics unchanged' if unchanged
-                    else 'Cannot change robot or topics while recording'
-                )
+                if not unchanged:
+                    return self._reject(request, response, 'Cannot change robot or topics while recording')
+                response.success = True
+                response.message = 'Recording topics unchanged'
                 return response
             if request.robot_type and request.robot_type != self._robot_type:
                 if self._finish_episode_in_progress() or (manager is not None and (
@@ -605,9 +615,7 @@ class RecordingService:
                     raise ValueError('Finish or discard this recording session before changing robot')
                 self._data_manager = None
         if not self._rosbag.is_available():
-            response.success = False
-            response.message = 'rosbag_recorder service unavailable'
-            return response
+            return self._reject(request, response, 'rosbag_recorder service unavailable')
         self._prepare_rosbag_topics(topics)
 
         # When the orchestrator forwards REFRESH_TOPICS from
@@ -732,22 +740,16 @@ class RecordingService:
 
     def _do_start(self, request, response):
         if self._finish_episode_in_progress():
-            response.success = False
-            response.message = 'START blocked: episode archive still running'
-            return response
+            return self._reject(request, response, 'START blocked: episode archive still running')
         if not request.robot_type:
-            response.success = False
-            response.message = 'START requires robot_type'
-            return response
+            return self._reject(request, response, 'START requires robot_type')
         if not self._rosbag.is_available():
-            response.success = False
-            response.message = 'rosbag_recorder service unavailable'
-            return response
+            return self._reject(request, response, 'rosbag_recorder service unavailable')
         dm = self._ensure_data_manager(request.task_info, request.robot_type)
         if dm.is_recording():
             response.success = False
             response.message = 'START blocked: recording already active'
-            self._node.get_logger().warn(response.message)
+            self._node.get_logger().warning(recording_message(response.message))
             return response
         if request.command == RecordingCommand.Request.START_SEGMENT:
             if not self._validate_start_segment(dm, request, response):
@@ -779,9 +781,7 @@ class RecordingService:
             dm._full_episode_dir(dm.get_current_full_episode_index()).mkdir(exist_ok=False)
         rosbag_path = dm.get_save_rosbag_path(allow_idle=True)
         if not rosbag_path:
-            response.success = False
-            response.message = 'Failed to resolve rosbag path'
-            return response
+            return self._reject(request, response, 'Failed to resolve rosbag path')
 
         episode_dir = Path(rosbag_path)
         if (getattr(request.task_info, 'task_type', '') == 'inference'
@@ -814,7 +814,7 @@ class RecordingService:
 
             dm.start_recording()
             dm_started = True
-            self._inference_writers_stopped = False
+            self._writers_stopped = False
             self._inference_archive_pending = False
         except Exception as exc:  # noqa: BLE001
             self._cleanup_failed_start(
@@ -834,12 +834,14 @@ class RecordingService:
                         break
             response.success = False
             response.message = f'START failed: {exc}'
-            self._node.get_logger().error(response.message)
+            self._node.get_logger().error(recording_message(response.message))
             self._publish_umbrella_status(
                 DataOperationStatus.FAILED, 'START', response.message)
             return response
         self._rosbag.publish_action_event('start')
 
+        self._node.get_logger().info(recording_message(
+            f'Recording started | service={self.SERVICE_NAME} path={rosbag_path}'))
         self._publish_umbrella_status(
             DataOperationStatus.RUNNING, 'START',
             f'Recording started at {rosbag_path}')
@@ -915,32 +917,34 @@ class RecordingService:
         The pending raw MJPEG remains on disk so a future ``submit_pending_recovery``
         call (on next service start) will retry.
         """
+        # A callback can run after a different recording command has started.
+        context = recording_message(f'service={self.SERVICE_NAME}')
         try:
             worker = self._ensure_transcoder()
         except Exception as exc:
             self._node.get_logger().error(
                 f"Transcoder pool unavailable: {exc!r}; "
-                f"episode {episode_dir} will need manual transcode"
+                f"episode {episode_dir} will need manual transcode | {context}"
             )
             return
         try:
-            worker.submit(episode_dir, on_complete=self._on_transcode_done)
+            worker.submit(episode_dir, on_complete=partial(self._on_transcode_done, context=context))
         except Exception as exc:
             self._node.get_logger().error(
-                f"Transcoder submit failed for {episode_dir}: {exc!r}"
+                f"Transcoder submit failed for {episode_dir}: {exc!r} | {context}"
             )
 
-    def _on_transcode_done(self, result):
+    def _on_transcode_done(self, result, *, context='recovery=true'):
         if result.success:
             self._node.get_logger().info(
-                f"Transcode done: {result.episode_dir.name} "
+                f"Transcode done: {result.episode_dir} "
                 f"({len(result.cameras_done)} cameras, "
-                f"{result.elapsed_sec:.1f}s, {result.encoder})"
+                f"{result.elapsed_sec:.1f}s, {result.encoder}) | {context}"
             )
         else:
             self._node.get_logger().error(
-                f"Transcode failed: {result.episode_dir.name} "
-                f"failures={result.cameras_failed} error={result.error}"
+                f"Transcode failed: {result.episode_dir} "
+                f"failures={result.cameras_failed} error={result.error} | {context}"
             )
 
     def resume_pending_transcodes(self, workspace_root):
@@ -967,7 +971,7 @@ class RecordingService:
                 self._last_video_stats = self._video_recorder.stop_episode() or {}
             except Exception as exc:  # pragma: no cover - defensive
                 self._node.get_logger().error(
-                    f'VideoRecorder.stop_episode raised: {exc!r}')
+                    recording_message(f'VideoRecorder.stop_episode raised: {exc!r}'))
 
     def _discard_camera_snapshot(self):
         self._last_camera_info_files = {}
@@ -986,7 +990,14 @@ class RecordingService:
                 }
             except Exception as exc:  # pragma: no cover - defensive
                 self._node.get_logger().error(
-                    f'CameraInfoSnapshot.stop_episode raised: {exc!r}')
+                    recording_message(f'CameraInfoSnapshot.stop_episode raised: {exc!r}'))
+
+    def _stop_writers_for_save(self):
+        # A failed metadata write retains the session and its original video stats.
+        if not self._writers_stopped:
+            self._rosbag.stop_rosbag()
+            self._stop_episode_writers()
+            self._writers_stopped = True
 
     def _do_stop_and_save(self, request, response, command_name: str, event: str):
         """STOP / FINISH / MOVE_TO_NEXT — save metadata, stop rosbag,
@@ -1002,20 +1013,16 @@ class RecordingService:
         if command_name == 'FINISH' and not self._validate_finish_target(request, response, active=True):
             return response
         if self._data_manager is None:
-            response.success = command_name != 'STOP_SEGMENT'
-            response.message = (
-                f'{command_name}: no DataManager — no-op'
-                if response.success
-                else f'{command_name}: no active recording session'
-            )
+            if command_name == 'STOP_SEGMENT':
+                return self._reject(request, response, f'{command_name}: no active recording session')
+            response.success = True
+            response.message = f'{command_name}: no DataManager — no-op'
             return response
         if not self._data_manager.is_recording():
-            response.success = command_name != 'STOP_SEGMENT'
-            response.message = (
-                f'{command_name}: no active recording — no-op'
-                if response.success
-                else f'{command_name}: no active recording'
-            )
+            if command_name == 'STOP_SEGMENT':
+                return self._reject(request, response, f'{command_name}: no active recording')
+            response.success = True
+            response.message = f'{command_name}: no active recording — no-op'
             return response
         if command_name == 'STOP_SEGMENT' and not self._validate_active_segment(
                 request, response, command_name):
@@ -1024,13 +1031,8 @@ class RecordingService:
         if getattr(getattr(self._data_manager, '_task_info', None), 'task_type', '') == 'inference':
             return self._save_inference_episode(request, response, event)
 
-        self._node.get_logger().info(
-            f'{command_name}: episode={self._data_manager._record_episode_count} '
-            f'status={self._data_manager.get_status()}')
-
         episode_dir = Path(self._data_manager.get_save_rosbag_path() or '')
-        self._rosbag.stop_rosbag()
-        self._stop_episode_writers()
+        self._stop_writers_for_save()
 
         self._data_manager.save_robotis_metadata(
             urdf_path=getattr(request, 'urdf_path', '') or '',
@@ -1068,6 +1070,8 @@ class RecordingService:
 
         if not (is_segmented_storage and finishes_full_episode):
             # The archive worker owns the terminal status for a final save.
+            self._node.get_logger().info(recording_message(
+                f'{command_name} saved | service={self.SERVICE_NAME} path={episode_dir}'))
             self._publish_umbrella_status(
                 DataOperationStatus.COMPLETED, command_name,
                 f'{command_name} saved — '
@@ -1085,10 +1089,7 @@ class RecordingService:
     def _save_inference_episode(self, request, response, event):
         """Keep recording ownership until metadata and archival both succeed."""
         dm = self._data_manager
-        if not getattr(self, '_inference_writers_stopped', False):
-            self._rosbag.stop_rosbag()
-            self._stop_episode_writers()
-            self._inference_writers_stopped = True
+        self._stop_writers_for_save()
         if not getattr(self, '_inference_archive_pending', False):
             dm.save_robotis_metadata(
                 urdf_path=getattr(request, 'urdf_path', '') or '',
@@ -1118,19 +1119,11 @@ class RecordingService:
 
     def _do_discard_saved_segment(self, request, response):
         if self._data_manager is None:
-            response.success = False
-            response.message = 'DISCARD_SEGMENT: no DataManager yet'
-            return response
+            return self._reject(request, response, 'DISCARD_SEGMENT: no DataManager yet')
         if self._finish_episode_in_progress():
-            response.success = False
-            response.message = (
-                'DISCARD_SEGMENT: episode archive still running'
-            )
-            return response
+            return self._reject(request, response, 'DISCARD_SEGMENT: episode archive still running')
         if self._data_manager.is_recording():
-            response.success = False
-            response.message = 'DISCARD_SEGMENT: stop/cancel active recording first'
-            return response
+            return self._reject(request, response, 'DISCARD_SEGMENT: stop/cancel active recording first')
         segment_index = int(request.segment_index)
         deleted = self._data_manager.discard_saved_subtask(segment_index)
         response.success = True
@@ -1156,13 +1149,11 @@ class RecordingService:
                 or dm is None or owner is None or owner.task_type != 'record'
                 or (owner.task_num, owner.task_name) != (task.task_num, task.task_name)
                 or dm.get_current_full_episode_index() != int(targets[0])):
-            response.success = False
-            response.message = 'Save target does not match the current recording episode'
+            self._reject(request, response, 'Save target does not match the current recording episode')
             return False
         if active:
             if not dm.is_recording() or dm.missing_subtasks_for_full_episode() != [request.segment_index]:
-                response.success = False
-                response.message = 'Final Save requires the last unsaved subtask to be recording'
+                self._reject(request, response, 'Final Save requires the last unsaved subtask to be recording')
                 return False
             return self._validate_active_segment(request, response, 'FINISH')
         return True
@@ -1171,18 +1162,14 @@ class RecordingService:
         if not self._validate_finish_target(request, response, active=False):
             return response
         if self._data_manager is None:
-            response.success = False
-            response.message = 'FINISH_EPISODE: no DataManager yet'
-            return response
+            return self._reject(request, response, 'FINISH_EPISODE: no DataManager yet')
         if self._data_manager.is_recording():
-            response.success = False
-            response.message = 'FINISH_EPISODE: save active subtask first'
-            return response
+            return self._reject(request, response, 'FINISH_EPISODE: save active subtask first')
         archive_errors = self._archive_errors_for_finish(self._data_manager)
         if archive_errors:
             response.success = False
             response.message = 'FINISH_EPISODE: ' + '; '.join(archive_errors)
-            self._node.get_logger().warn(response.message)
+            self._node.get_logger().warning(recording_message(response.message))
             return response
         if not self._start_finish_episode_thread(self._data_manager):
             response.success = True
@@ -1194,13 +1181,9 @@ class RecordingService:
 
     def _do_discard_episode(self, request, response):
         if self._data_manager is None:
-            response.success = False
-            response.message = 'DISCARD_EPISODE: no DataManager yet'
-            return response
+            return self._reject(request, response, 'DISCARD_EPISODE: no DataManager yet')
         if self._finish_episode_in_progress():
-            response.success = False
-            response.message = 'DISCARD_EPISODE: episode archive still running'
-            return response
+            return self._reject(request, response, 'DISCARD_EPISODE: episode archive still running')
         target_full_idx = self._extract_full_episode_index(request)
 
         def discard_saved():
@@ -1212,13 +1195,10 @@ class RecordingService:
             if target_full_idx is not None:
                 active_idx = self._data_manager.get_current_full_episode_index()
                 if target_full_idx != active_idx:
-                    response.success = False
-                    response.message = (
+                    return self._reject(
+                        request, response,
                         f'DISCARD_EPISODE: active episode is {active_idx}, '
                         f'but request targeted {target_full_idx}')
-                    return response
-            self._node.get_logger().info(
-                f'DISCARD_EPISODE: target_full_idx={target_full_idx} active=True')
             response = self._do_discard(
                 request,
                 response,
@@ -1228,9 +1208,6 @@ class RecordingService:
             if not response.success:
                 return response
             deleted = discard_saved()
-            self._node.get_logger().info(
-                f'DISCARD_EPISODE: target_full_idx={target_full_idx} '
-                f'deleted_saved_subtasks={deleted}')
             response.message = (
                 f'Episode discarded ({deleted} saved subtask(s) removed)'
                 if deleted else 'Episode discarded'
@@ -1239,12 +1216,7 @@ class RecordingService:
                 DataOperationStatus.CANCELLED, 'DISCARD_EPISODE',
                 response.message)
             return response
-        self._node.get_logger().info(
-            f'DISCARD_EPISODE: target_full_idx={target_full_idx} active=False')
         deleted = discard_saved()
-        self._node.get_logger().info(
-            f'DISCARD_EPISODE: target_full_idx={target_full_idx} '
-            f'deleted_saved_subtasks={deleted}')
         response.success = True
         response.message = (
             f'Episode discarded ({deleted} saved subtask(s) removed)'
@@ -1289,14 +1261,12 @@ class RecordingService:
         ``finish``, which other consumers may still discriminate on.
         """
         if self._data_manager is None:
-            response.success = False
-            response.message = 'RERECORD: no active recording session'
-            return response
+            return self._reject(request, response, 'RERECORD: no active recording session')
 
-        self._rosbag.stop_rosbag()
-        self._stop_episode_writers()
+        retrying_save = self._writers_stopped and self._data_manager.is_recording()
+        self._stop_writers_for_save()
 
-        if request.urdf_path:
+        if request.urdf_path or retrying_save:
             self._data_manager.save_robotis_metadata(
                 urdf_path=request.urdf_path,
                 video_stats=self._last_video_stats,
@@ -1330,9 +1300,7 @@ class RecordingService:
         never read it), so idle CANCEL now responds with a no-op.
         """
         if self._data_manager is None:
-            response.success = False
-            response.message = 'CANCEL: no DataManager yet'
-            return response
+            return self._reject(request, response, 'CANCEL: no DataManager yet')
 
         if self._data_manager.is_recording():
             if (
@@ -1345,12 +1313,11 @@ class RecordingService:
         is_segment_cancel = (
             request.command == RecordingCommand.Request.CANCEL_SEGMENT
         )
-        response.success = not is_segment_cancel
-        response.message = (
-            'CANCEL_SEGMENT: no active recording'
-            if is_segment_cancel
-            else 'CANCEL: no active recording — nothing to discard'
-        )
+        if is_segment_cancel:
+            self._reject(request, response, 'CANCEL_SEGMENT: no active recording')
+        else:
+            response.success = True
+            response.message = 'CANCEL: no active recording — nothing to discard'
         self._publish_umbrella_status(
             DataOperationStatus.IDLE, 'CANCEL', response.message)
         return response
@@ -1373,22 +1340,18 @@ class RecordingService:
         the episode counter so the next START reuses the same slot.
         """
         if self._data_manager is None:
-            response.success = False
-            response.message = 'CANCEL: no active recording session'
-            return response
+            return self._reject(request, response, 'CANCEL: no active recording session')
 
         try:
             episode_dir = self._data_manager.active_discard_path()
         except ValueError as exc:
-            response.success = False
-            response.message = f'CANCEL: {exc}'
-            return response
+            return self._reject(request, response, f'CANCEL: {exc}')
 
         # 1. Close mp4/parquet writers + ffmpeg before the bag dir is
         #    deleted underneath them.
         inference_recording = getattr(
             getattr(self._data_manager, '_task_info', None), 'task_type', '') == 'inference'
-        already_stopped = inference_recording and getattr(self, '_inference_writers_stopped', False)
+        already_stopped = self._writers_stopped
         if not already_stopped:
             self._stop_video_writer()
 
@@ -1398,12 +1361,12 @@ class RecordingService:
             if not already_stopped:
                 self._rosbag.stop_and_delete_rosbag()
             if inference_recording:
-                self._inference_writers_stopped = True
+                self._writers_stopped = True
         except Exception as exc:  # noqa: BLE001
             if inference_recording:
                 raise
             self._node.get_logger().warning(
-                f'stop_and_delete_rosbag failed: {exc!r}')
+                recording_message(f'stop_and_delete_rosbag failed: {exc!r} | path={episode_dir}'))
 
         # Once bag deletion is accepted the path can already be gone.
         # Do not let shutdown write calibration there if the final sweep fails.
@@ -1416,15 +1379,17 @@ class RecordingService:
             try:
                 shutil.rmtree(episode_dir)
             except Exception as exc:  # noqa: BLE001
-                if inference_recording:
+                if inference_recording or already_stopped:
                     raise
                 self._node.get_logger().warning(
-                    f'episode_dir cleanup failed: {episode_dir}: {exc!r}')
+                    recording_message(f'episode_dir cleanup failed: {exc!r} | path={episode_dir}'))
 
         # 4. Flip session to idle without bumping the episode counter.
         self._data_manager.discard_recording(
             reset_subtask_index=reset_subtask_index,
         )
+        self._node.get_logger().info(recording_message(
+            f'Recording cancelled | service={self.SERVICE_NAME} path={episode_dir}'))
         self._inference_archive_pending = False
         try:
             self._rosbag.publish_action_event(event)
@@ -1458,7 +1423,7 @@ class RecordingService:
             f'{command_name}: active subtask is {active}, '
             f'but request targeted {requested}'
         )
-        self._node.get_logger().warn(response.message)
+        self._node.get_logger().warning(recording_message(response.message))
         return False
 
     def _validate_start_segment(self, data_manager, request, response) -> bool:
@@ -1488,7 +1453,7 @@ class RecordingService:
                 'START_SEGMENT: current episode already has all subtasks; '
                 'finish or discard episode before starting again'
             )
-            self._node.get_logger().warn(response.message)
+            self._node.get_logger().warning(recording_message(response.message))
             return False
 
         expected = missing[0]
@@ -1500,7 +1465,7 @@ class RecordingService:
             f'START_SEGMENT: next available subtask is {expected}, '
             f'but request targeted {requested}'
         )
-        self._node.get_logger().warn(response.message)
+        self._node.get_logger().warning(recording_message(response.message))
         return False
 
     @staticmethod

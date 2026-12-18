@@ -67,6 +67,7 @@ done.wait(10)
 @pytest.mark.parametrize("mode", ["normal", "startup_failure", "crash", "no_readiness", "duplicate", "orchestrator_exit"])
 def test_launch_readiness_exit_and_singleton(mode, tmp_path, monkeypatch):
     from contextlib import nullcontext
+    from unittest.mock import Mock
 
     monkeypatch.setenv("TEST_OUTPUT", str(tmp_path))
     monkeypatch.setenv("TEST_MODE", mode)
@@ -89,6 +90,8 @@ def test_launch_readiness_exit_and_singleton(mode, tmp_path, monkeypatch):
         return ExecuteProcess(**kwargs)
 
     monkeypatch.setattr(module, "ExecuteProcess", harmless_runtime)
+    startup_logger = Mock()
+    monkeypatch.setattr(module, "get_logger", lambda name: startup_logger)
     dependent = ExecuteProcess(cmd=[sys.executable, "-c", DEPENDENT])
     if mode == "orchestrator_exit":
         orch_spec = importlib.util.spec_from_file_location(
@@ -119,6 +122,14 @@ def test_launch_readiness_exit_and_singleton(mode, tmp_path, monkeypatch):
         assert not (tmp_path / "dependent.json").exists()
     if mode in ("normal", "no_readiness", "orchestrator_exit"):
         assert (tmp_path / "stopped").exists()
+    if mode == "no_readiness":
+        startup_logger.error.assert_called_once()
+        detail = startup_logger.error.call_args.args[0]
+        assert "Policy Runtime startup timed out" in detail
+        assert f"pid={(tmp_path / 'pid').read_text()}" in detail
+        assert "timeout_s=0.4" in detail and str(tmp_path / "ready") in detail
+    else:
+        startup_logger.error.assert_not_called()
     if (tmp_path / "pid").exists():
         with pytest.raises(ProcessLookupError):
             os.kill(int((tmp_path / "pid").read_text()), 0)

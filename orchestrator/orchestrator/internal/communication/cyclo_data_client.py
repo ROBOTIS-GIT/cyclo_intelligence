@@ -32,8 +32,8 @@ Design notes:
 """
 
 from dataclasses import dataclass
-import logging
 import threading
+import traceback
 import uuid
 from typing import Optional
 
@@ -49,9 +49,6 @@ from interfaces.srv import (
 
 from rclpy.callback_groups import CallbackGroup, ReentrantCallbackGroup
 from rclpy.node import Node
-
-
-logger = logging.getLogger(__name__)
 
 
 SERVICE_NAMES = {
@@ -131,16 +128,33 @@ class CycloDataClient:
         req.segment_index = int(segment_index)
         client = self._inference_recording if inference else self._recording
         label = 'inference_recording' if inference else 'recording'
+        logger = self._node.get_logger()
+        context = f'service={SERVICE_NAMES[label]} command={command} request_id={req.request_id}'
         if not client.wait_for_service(timeout_sec=0.0):
+            logger.error(f'Recording not submitted: service unavailable | {context}')
             return CallResult(False, f'cyclo_data {label} service unavailable')
+        logger.info(f'Submitting recording command | {context}')
         try:
             result = self._call(client, req, timeout_sec, label)
         except Exception as exc:
-            logger.warning('Recording transport raised; querying receipt: %s', exc)
-            return self.query_recording_result(req.request_id, inference=inference)
-        if result.response is None:
-            return self.query_recording_result(req.request_id, inference=inference)
-        return self._recording_result(req.request_id, result)
+            logger.warning(f'Recording transport failed; querying receipt: {exc} | {context}')
+            result = self.query_recording_result(req.request_id, inference=inference)
+        else:
+            if result.response is None:
+                result = self.query_recording_result(req.request_id, inference=inference)
+            else:
+                result = self._recording_result(req.request_id, result)
+        if result.outcome_unknown:
+            logger.warning(f'Recording outcome unconfirmed: {result.message} | {context}')
+        elif not result.success:
+            if getattr(result.response, 'command_state', '') == 'rejected':
+                logger.warning(f'Recording command rejected: {result.message} | {context}')
+            else:
+                logger.error(f'Recording command failed: {result.message} | {context}')
+        else:
+            # A successful RPC can precede a failed background archive.
+            logger.debug(f'Recording command acknowledged | {context}')
+        return result
 
     def query_recording_result(self, request_id, timeout_sec=1.0, *, inference=False):
         req = RecordingCommand.Request()
@@ -284,9 +298,12 @@ class CycloDataClient:
     # ------------------------------------------------------------------
 
     def _call(self, client, request, timeout_sec: float, label: str) -> CallResult:
+        logger = self._node.get_logger()
+        request_id = getattr(request, 'request_id', '')
+        suffix = f' | request_id={request_id}' if request_id else ''
         if not client.wait_for_service(timeout_sec=0.0):
             msg = f'cyclo_data service unavailable: {SERVICE_NAMES[label]}'
-            logger.warning(msg)
+            logger.warning(msg + suffix)
             return CallResult(success=False, message=msg, response=None)
 
         future = client.call_async(request)
@@ -304,19 +321,19 @@ class CycloDataClient:
         if not done_event.wait(timeout=wait_timeout):
             future.cancel()
             msg = f'cyclo_data call timed out after {timeout_sec:.1f}s: {label}'
-            logger.warning(msg)
+            logger.warning(msg + suffix)
             return CallResult(success=False, message=msg, response=None)
 
         try:
             response = future.result()
         except Exception as exc:  # noqa: BLE001 — want to surface any RPC error
             msg = f'cyclo_data call raised for {label}: {exc}'
-            logger.exception(msg)
+            logger.error(f'{msg}{suffix}\n{traceback.format_exc()}')
             return CallResult(success=False, message=msg, response=None)
 
         if response is None:
             msg = f'cyclo_data call returned None: {label}'
-            logger.warning(msg)
+            logger.warning(msg + suffix)
             return CallResult(success=False, message=msg, response=None)
 
         success = getattr(response, 'success', False)

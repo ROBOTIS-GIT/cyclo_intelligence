@@ -285,6 +285,34 @@ def test_preview_ignores_robot_source():
     assert robot.previews and not robot.commands
 
 
+@pytest.mark.parametrize("reason", ["controller_error", "source_timeout"])
+def test_handoff_diagnostics_only_log_transitions(reason, mode, caplog):
+    caplog.set_level("INFO", logger="main_runtime.service_handler")
+    handler, _, _, robot = setup_session(mode=mode)
+    for state, why in [("yielded", "teleop"), ("ready", ""), ("blocked", reason)]:
+        robot.transition(state, why)
+        for _ in range(20):
+            handler.poll_handoff()
+            handler.handle(SimpleNamespace(command=CMD_STATUS))
+    assert caplog.text.count("Waiting for model control: teleop") == 1
+    assert caplog.text.count("Automatic inference resume accepted") == 1
+    assert caplog.text.count(f"Control unavailable: {reason}; START required.") == 1
+    assert "automatic_resume=cancelled policy=lerobot:act" in caplog.text
+
+
+def test_coordinated_handoff_does_not_log_token_or_repeat_ready(mode, caplog):
+    caplog.set_level("INFO", logger="main_runtime.service_handler")
+    handler, _, _, robot = _coordinated_session(mode)
+    robot.transition("ready")
+    for _ in range(20):
+        result = handler.handle(SimpleNamespace(command=CMD_STATUS))
+    assert result.handoff_ready and result.handoff_token
+    handler.handle(SimpleNamespace(command=CMD_STOP))
+    assert caplog.text.count("Preparing to resume inference") == 1
+    assert caplog.text.count("Automatic inference resume cancelled | command=STOP") == 1
+    assert result.handoff_token not in caplog.text
+
+
 def test_fast_roundtrip_discards_old_actions_even_if_poll_misses_teleop(mode):
     handler, session, loop, robot = setup_session(mode=mode)
     robot.transition("yielded", "teleop")

@@ -17,6 +17,10 @@
  */
 
 import { createSlice } from '@reduxjs/toolkit';
+import HFStatus from '../../constants/HFStatus';
+
+// Remember one publisher queue's worth of completed jobs across retries.
+const HF_JOB_HISTORY_LIMIT = 10;
 
 const initialState = {
   // --- Merge (rosbag task folders) -----------------------------------------
@@ -49,18 +53,9 @@ const initialState = {
   hfUserId: '',
   hfRepoIdUpload: '',
   hfRepoIdDownload: '',
-  hfStatus: 'Idle',
   hfDataType: 'dataset',
-  uploadStatus: {
-    current: 0,
-    total: 0,
-    percentage: 0.0,
-  },
-  downloadStatus: {
-    current: 0,
-    total: 0,
-    percentage: 0.0,
-  },
+  hfTransfer: { status: HFStatus.IDLE },
+  closedHFJobIds: [],
 
   // --- Conversion (rosbag → MP4 → LeRobot) progress -----------------------
   // Sourced from /data/status (DataOperationStatus) filtered by
@@ -122,17 +117,43 @@ const editDatasetSlice = createSlice({
     setHFRepoIdDownload: (state, action) => {
       state.hfRepoIdDownload = action.payload;
     },
-    setHFStatus: (state, action) => {
-      state.hfStatus = action.payload;
-    },
     setHFDataType: (state, action) => {
       state.hfDataType = action.payload;
     },
-    setUploadStatus: (state, action) => {
-      state.uploadStatus = action.payload;
+    resetHFTransfer: (state) => {
+      state.hfTransfer = { status: HFStatus.IDLE };
+      state.closedHFJobIds = [];
     },
-    setDownloadStatus: (state, action) => {
-      state.downloadStatus = action.payload;
+    acceptHFTransfer: (state, { payload }) => {
+      // A fast transfer can finish before its service response reaches the UI.
+      if (state.hfTransfer.job_id === payload.job_id || state.closedHFJobIds.includes(payload.job_id)) return;
+      state.hfTransfer = {
+        ...payload,
+        status: payload.operation === 'upload' ? HFStatus.UPLOADING : HFStatus.DOWNLOADING,
+      };
+    },
+    receiveHFTransfer: (state, { payload }) => {
+      const previous = state.hfTransfer;
+      if (payload.job_id && state.closedHFJobIds.includes(payload.job_id)) return;
+      if (previous.job_id) {
+        // Once job-scoped snapshots are available, ignore the unscoped legacy topic.
+        if (!payload.job_id) return;
+        const active = previous.status === HFStatus.UPLOADING || previous.status === HFStatus.DOWNLOADING;
+        if (active && payload.job_id !== previous.job_id) return;
+      }
+      if (payload.status === HFStatus.IDLE && payload.operation !== 'stop') return;
+      if (payload.job_id && [HFStatus.SUCCESS, HFStatus.FAILED, HFStatus.IDLE].includes(payload.status)) {
+        state.closedHFJobIds.unshift(payload.job_id);
+        if (state.closedHFJobIds.length > HF_JOB_HISTORY_LIMIT) state.closedHFJobIds.pop();
+      }
+      state.hfTransfer = payload;
+      const [owner, repo] = (payload.repo_id || '').split('/');
+      if (owner && repo) {
+        // A repository can be owned by an organization, not the signed-in user.
+        const input = owner === state.hfUserId ? repo : payload.repo_id;
+        if (payload.operation === 'upload') state.hfRepoIdUpload = input;
+        if (payload.operation === 'download') state.hfRepoIdDownload = input;
+      }
     },
     setConversionStatus: (state, action) => {
       state.conversionStatus = { ...state.conversionStatus, ...action.payload };
@@ -154,10 +175,10 @@ export const {
   setHFUserId,
   setHFRepoIdUpload,
   setHFRepoIdDownload,
-  setHFStatus,
   setHFDataType,
-  setUploadStatus,
-  setDownloadStatus,
+  acceptHFTransfer,
+  receiveHFTransfer,
+  resetHFTransfer,
   setConversionStatus,
 } = editDatasetSlice.actions;
 

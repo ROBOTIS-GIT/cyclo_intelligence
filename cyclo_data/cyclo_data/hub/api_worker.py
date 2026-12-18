@@ -20,9 +20,34 @@ import logging
 import multiprocessing
 import os
 import queue
+import subprocess
 import time
+from uuid import uuid4
 
 from cyclo_data.recorder.session_manager import DataManager
+
+
+def _failure_detail(exc):
+    """Safe for ROS and UI: HTTP exception text may contain credentials or signed URLs."""
+    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if isinstance(status, int):
+        return f'{type(exc).__name__} (HTTP {status})'
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f'hf CLI exited with code {exc.returncode}'
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return f'{type(exc).__name__} ({os.strerror(exc.errno)})'
+    return type(exc).__name__
+
+
+class _TaskProgressQueue:
+    """Tag updates so late messages cannot leak into a subsequent transfer."""
+
+    def __init__(self, progress_queue, request_id):
+        self._queue = progress_queue
+        self._request_id = request_id
+
+    def put_nowait(self, progress):
+        self._queue.put_nowait((self._request_id, progress))
 
 
 class HfApiWorker:
@@ -41,35 +66,25 @@ class HfApiWorker:
     _INPUT_QUEUE_MAX = 10
     _OUTPUT_QUEUE_MAX = 10
 
-    def __init__(self):
-        self.input_queue = multiprocessing.Queue(maxsize=self._INPUT_QUEUE_MAX)
-        self.output_queue = multiprocessing.Queue(maxsize=self._OUTPUT_QUEUE_MAX)
-        self.progress_queue = multiprocessing.Queue(
+    def __init__(self, *, logger=None):
+        # Do not inherit ROS executor threads or logging locks from the parent.
+        self._context = multiprocessing.get_context('spawn')
+        self.input_queue = self._context.Queue(maxsize=self._INPUT_QUEUE_MAX)
+        self.output_queue = self._context.Queue(maxsize=self._OUTPUT_QUEUE_MAX)
+        self.progress_queue = self._context.Queue(
             maxsize=self._PROGRESS_QUEUE_MAX
         )
         self.process = None
-        self.logger = logging.getLogger('HfApiWorker')
+        self.logger = logger if logger is not None else logging.getLogger('HfApiWorker')
+        self._death_reported = False
 
         # Task state management
         self.is_processing = False
         self.current_task = None
         self.start_time = None
 
-        # Progress tracking
-        self.current_progress = {
-            'current': 0,
-            'total': 0,
-            'percentage': 0.0,
-            'is_downloading': False,
-            'repo_id': '',
-            'repo_type': ''
-        }
-        self.last_logged_current_progress = -1  # Track last logged current value
-
-        # Basic config for the main process logger
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(name)s - %(levelname)s - %(message)s')
+        self.job_id = ''
+        self.current_progress = {}
 
     def start(self):
         if self.process and self.process.is_alive():
@@ -79,7 +94,7 @@ class HfApiWorker:
         try:
             self.logger.info('Starting HF API worker process...')
 
-            self.process = multiprocessing.Process(
+            self.process = self._context.Process(
                 target=self._worker_process_loop,
                 args=(
                     self.input_queue,
@@ -89,6 +104,7 @@ class HfApiWorker:
             )
 
             self.process.start()
+            self._death_reported = False
             self.logger.info(f'HF API worker process started with PID: {self.process.pid}')
             return True
 
@@ -138,16 +154,18 @@ class HfApiWorker:
             self.logger.error('Cannot send request, HF API worker process is not running.')
             return False
         try:
-            self.input_queue.put_nowait(request_data)
+            request_id = uuid4().hex
+            self.input_queue.put_nowait(dict(request_data, request_id=request_id))
         except queue.Full:
             # By design only one request is in flight; reaching the cap
             # means a stuck consumer or a bug — refuse loudly rather
             # than block the service callback.
             self.logger.error(
-                'HF API input_queue is full (cap=%d); request dropped.',
-                self._INPUT_QUEUE_MAX,
+                f'HF API input_queue is full (cap={self._INPUT_QUEUE_MAX}); request dropped.'
             )
             return False
+        self.job_id = request_id
+        self.current_progress = {}
         self.is_processing = True
         self.current_task = request_data
         self.start_time = time.time()
@@ -161,11 +179,15 @@ class HfApiWorker:
 
     def check_task_status(self) -> dict:
         """Check the current task status and return appropriate message."""
+        task = self.current_task or {}
+        mode = task.get('mode')
         result = {
-            'operation': '',
+            'job_id': self.job_id if task else '',
+            'operation': mode or '',
             'status': 'Idle',
-            'repo_id': '',
-            'local_path': '',
+            'repo_type': task.get('repo_type', ''),
+            'repo_id': task.get('repo_id', ''),
+            'local_path': task.get('local_dir', ''),
             'message': '',
             'progress': {
                 'current': 0,
@@ -174,10 +196,14 @@ class HfApiWorker:
             }
         }
 
-        mode = None
-
         if not self.is_alive():
-            self.logger.error('HF API worker process died')
+            if not self._death_reported:
+                self._death_reported = True
+                exitcode = getattr(self.process, 'exitcode', None)
+                self.logger.error(
+                    f'HF API worker process died: exitcode={exitcode} '
+                    f'operation={result["operation"]} repo={result["repo_id"]} '
+                    f'job_id={result["job_id"]}')
             result['status'] = 'Failed'
             result['message'] = 'HF API worker process died'
             return result
@@ -187,48 +213,41 @@ class HfApiWorker:
             return result
 
         try:
-            if self.current_task:
-                mode = self.current_task.get('mode', 'Processing')
-                result['repo_id'] = self.current_task.get('repo_id', '')
-                result['local_path'] = self.current_task.get('local_path', '')
-
-            # Check for download progress
+            # Check for transfer progress
             if mode == 'download' or mode == 'upload':
                 # Check for progress updates from worker process
                 self.current_progress = self.get_progress_from_progress_queue()
-                current = self.current_progress.get('current', 0)
-                total = self.current_progress.get('total', 0)
-                percentage = self.current_progress.get('percentage', 0.0)
-                result['progress']['current'] = current
-                result['progress']['total'] = total
-                result['progress']['percentage'] = percentage
-
-                # Only log when current value changes
-                if current != self.last_logged_current_progress:
-                    # self.logger.info(f'{mode.capitalize()} {current}/{total} ({percentage}%)')
-                    self.last_logged_current_progress = current
+                result['progress'].update(self.current_progress)
 
             # Check for task result
             task_result = self.get_result(block=False, timeout=0.1)
+            # Nonfatal setup and metadata warnings precede the terminal result.
+            while task_result and task_result[0] == 'warning':
+                self.logger.warning(
+                    f'HF {mode} {task_result[1]} | repo={result["repo_id"]} job_id={self.job_id}')
+                task_result = self.get_result(block=False, timeout=0.1)
             if task_result:
                 status, message = task_result
+                context = f'repo={result["repo_id"]} job_id={self.job_id}'
                 if status == 'success':
                     log_message = f'✅ HF API task completed successfully:\n{message}'
-                    self.logger.info(log_message)
+                    self.logger.info(f'HF {mode} completed | {context}')
                     self.is_processing = False
                     self.current_task = None
 
-                    result['operation'] = mode
+                    if mode in ('download', 'upload') and 'total_bytes' in result['progress']:
+                        result['progress'].update(
+                            percentage=100.0, transferred_bytes=result['progress']['total_bytes'],
+                            bytes_per_second=0.0, eta_seconds=0)
                     result['status'] = 'Success'
                     result['message'] = log_message
                     return result
                 elif status == 'error':
                     log_message = f'❌ HF API task failed:\n{message}'
-                    self.logger.error(log_message)
+                    self.logger.error(f'HF {mode} failed: {message} | {context}')
                     self.is_processing = False
                     self.current_task = None
 
-                    result['operation'] = mode
                     result['status'] = 'Failed'
                     result['message'] = log_message
                     return result
@@ -236,19 +255,16 @@ class HfApiWorker:
             # Still processing - return appropriate status message
             if mode:
                 if mode == 'upload':
-                    result['operation'] = mode
                     result['status'] = 'Uploading'
                     return result
                 elif mode == 'download':
-                    result['operation'] = mode
                     result['status'] = 'Downloading'
+                    result['message'] = self.current_progress.get('message', '')
                     return result
                 elif mode == 'delete':
-                    result['operation'] = mode
                     result['status'] = 'Deleting'
                     return result
                 elif mode in ['get_dataset_list', 'get_model_list']:
-                    result['operation'] = mode
                     result['status'] = 'Fetching'
                     return result
                 else:
@@ -277,7 +293,9 @@ class HfApiWorker:
         try:
             for _ in range(self._PROGRESS_DRAIN_BATCH):
                 try:
-                    latest_progress = self.progress_queue.get_nowait()
+                    request_id, progress = self.progress_queue.get_nowait()
+                    if request_id == self.job_id:
+                        latest_progress = progress
                 except queue.Empty:
                     break
         except Exception as e:
@@ -288,44 +306,27 @@ class HfApiWorker:
 
     @staticmethod
     def _worker_process_loop(input_queue, output_queue, progress_queue):
-        # Set up logging for the worker process
-        logging.basicConfig(
-            level=logging.INFO,
-            format='[HF_API_WORKER] %(levelname)s: %(message)s')
-        logger = logging.getLogger('hf_api_worker')
+        def report_warning(stage, exc):
+            output_queue.put(('warning', f'{stage} failed: {_failure_detail(exc)}'))
 
+        # This is a dedicated child, never the ROS node. The SDK, native helpers
+        # and CLI can print HTTP bodies or signed URLs to either inherited fd.
+        # The parent reports typed failures and consumes the separate progress queue.
+        with open(os.devnull, 'wb') as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
         try:
-            logger.info(f'HF API worker process started with PID: {os.getpid()}')
-            logger.info('Worker is ready and waiting for requests')
-
-            # Set progress queue for DataManager
-            DataManager.set_progress_queue(progress_queue)
-
-            request_count = 0
-            last_log_time = time.time()
-
             while True:
                 try:
-                    # Log periodic status
-                    current_time = time.time()
-                    if current_time - last_log_time > 30.0:  # Log every 30 seconds
-                        logger.debug(
-                            'Worker still alive, processed %d requests, input qsize=%d',
-                            request_count, input_queue.qsize(),
-                        )
-                        last_log_time = current_time
-
                     # Check for new requests
                     try:
                         data = input_queue.get(timeout=1.0)
 
                         if data is None:  # Shutdown signal
-                            logger.info('Received shutdown signal')
                             break
 
-                        request_count += 1
-                        logger.info(f'*** Received HF API request #{request_count} ***')
-
+                        DataManager.set_progress_queue(
+                            _TaskProgressQueue(progress_queue, data['request_id']))
                         mode = data.get('mode')
                         repo_id = data.get('repo_id')
                         repo_type = data.get('repo_type')
@@ -334,66 +335,57 @@ class HfApiWorker:
                         endpoint = data.get('endpoint')
                         token = data.get('token')
 
-                        logger.info(
-                            f'Processing {mode} request for repo: {repo_id} '
-                            f'(endpoint={endpoint or "<default>"})'
-                        )
-
                         # Process the request based on mode
                         if mode == 'upload':
-                            logger.info(f'Starting upload for repo: {repo_id}')
                             result = DataManager.upload_huggingface_repo(
                                 repo_id=repo_id,
                                 repo_type=repo_type,
                                 local_dir=local_dir,
                                 endpoint=endpoint,
                                 token=token,
+                                raise_on_error=True,
+                                on_warning=report_warning,
                             )
                             if result:
                                 message = f'Uploaded Hugging Face repo: {repo_id}'
-                                logger.info(f'✅ Upload completed: {repo_id}')
                                 output_queue.put(('success', message))
                             else:
                                 message = (f'Failed to upload Hugging Face repo'
                                            f'\n{repo_id}, '
                                            f'\nPlease check the repo ID and try again.')
-                                logger.error(f'❌ Upload failed: {repo_id}')
                                 output_queue.put(('error', message))
 
                         elif mode == 'download':
-                            logger.info(f'Starting download for repo: {repo_id}')
                             result = DataManager.download_huggingface_repo(
                                 repo_id=repo_id,
                                 repo_type=repo_type,
                                 local_dir=local_dir,
                                 endpoint=endpoint,
                                 token=token,
+                                raise_on_error=True,
+                                on_warning=report_warning,
                             )
                             if result:
                                 message = f'Downloaded Hugging Face repo: {repo_id}'
-                                logger.info(f'✅ Download completed: {repo_id}')
                                 output_queue.put(('success', message))
                             else:
                                 message = (f'Failed to download Hugging Face repo:'
                                            f'\n{repo_id}, '
                                            f'\nPlease check the repo ID and try again.')
-                                logger.error(f'❌ Download failed: {repo_id}')
                                 output_queue.put(('error', message))
 
                         elif mode == 'delete':
-                            logger.info(f'Starting delete for repo: {repo_id}')
                             DataManager.delete_huggingface_repo(
                                 repo_id=repo_id,
                                 repo_type=repo_type,
                                 endpoint=endpoint,
                                 token=token,
+                                raise_on_error=True,
                             )
                             message = f'Deleted Hugging Face repo: {repo_id}'
-                            logger.info(f'✅ Delete completed: {repo_id}')
                             output_queue.put(('success', message))
 
                         elif mode == 'get_dataset_list':
-                            logger.info(f'Starting dataset list fetch for author: {author}')
                             DataManager.get_huggingface_repo_list(
                                 author=author,
                                 data_type='dataset',
@@ -401,11 +393,9 @@ class HfApiWorker:
                                 token=token,
                             )
                             message = f'Got dataset list for author: {author}'
-                            logger.info(f'✅ Dataset list fetch completed: {author}')
                             output_queue.put(('success', message))
 
                         elif mode == 'get_model_list':
-                            logger.info(f'Starting model list fetch for author: {author}')
                             DataManager.get_huggingface_repo_list(
                                 author=author,
                                 data_type='model',
@@ -413,29 +403,19 @@ class HfApiWorker:
                                 token=token,
                             )
                             message = f'Got model list for author: {author}'
-                            logger.info(f'✅ Model list fetch completed: {author}')
                             output_queue.put(('success', message))
 
                         else:
                             error_msg = f'Unknown mode: {mode}'
-                            logger.error(error_msg)
                             output_queue.put(('error', error_msg))
 
                     except queue.Empty:
                         continue
 
                 except Exception as e:
-                    error_msg = f'HF API operation error: {str(e)}'
-                    logger.error(error_msg)
-                    import traceback
-                    logger.error(f'Traceback: {traceback.format_exc()}')
+                    error_msg = f'HF API operation error: {_failure_detail(e)}'
                     output_queue.put(('error', error_msg))
 
         except Exception as e:
-            error_msg = f'HF API worker initialization error: {str(e)}'
-            logger.error(error_msg)
-            import traceback
-            logger.error(f'Traceback: {traceback.format_exc()}')
+            error_msg = f'HF API worker initialization error: {_failure_detail(e)}'
             output_queue.put(('error', error_msg))
-
-        logger.info('HF API worker process shutting down')

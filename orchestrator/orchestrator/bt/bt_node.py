@@ -23,7 +23,8 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 import rclpy
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.logging import get_logger
 from rclpy.node import Node
 from interfaces.srv import GetNodeCatalog
 from interfaces.srv import LoadAndRunTree
@@ -443,7 +444,7 @@ class BehaviorTreeNode(Node):
 def main(args=None):
     """Run the behavior tree node."""
     rclpy.init(args=args)
-
+    bt_node = None
     try:
         bt_node = BehaviorTreeNode()
         executor = MultiThreadedExecutor()
@@ -452,10 +453,11 @@ def main(args=None):
         bt_node.get_logger().info('Behavior Tree Node is running')
         executor.spin()
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     except Exception as e:
-        print(f'Error in BT node: {e}')
+        logger = bt_node.get_logger() if bt_node is not None else get_logger('orchestrator_bt_node')
+        logger.error(f'Behavior tree node failed: {e!r}')
     finally:
         if rclpy.ok():
             rclpy.shutdown()

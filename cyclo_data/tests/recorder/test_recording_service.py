@@ -10,31 +10,7 @@ import sys
 
 import pytest
 
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(_REPO_ROOT / "cyclo_data"))
-sys.path.insert(0, str(_REPO_ROOT / "orchestrator"))
-sys.path.insert(0, str(_REPO_ROOT / "shared"))
-
-import cyclo_data  # noqa: E402
-import cyclo_data.recorder  # noqa: E402
-import cyclo_data.services  # noqa: E402
-
-
-def _stub_module(name: str, **attrs) -> None:
-    if name in sys.modules:
-        module = sys.modules[name]
-        for key, value in attrs.items():
-            setattr(module, key, value)
-        return
-    parts = name.split(".")
-    for idx in range(1, len(parts)):
-        parent = ".".join(parts[:idx])
-        sys.modules.setdefault(parent, ModuleType(parent))
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    sys.modules[name] = module
+from _recorder_imports import isolated_imports
 
 
 class _RecordingStatus:
@@ -87,37 +63,41 @@ class _EditDataset:
         DELETE_REVIEWED = 2
 
 
-_stub_module(
-    "interfaces.msg",
-    DataOperationStatus=_DataOperationStatus,
-    RecordingStatus=_RecordingStatus,
-)
-_stub_module("interfaces.srv", RecordingCommand=_RecordingCommand, EditDataset=_EditDataset)
-_stub_module("huggingface_hub", HfApi=_Dummy)
-_stub_module(
-    "cyclo_data.hub.progress_tracker",
-    HuggingFaceLogCapture=_Dummy,
-    HuggingFaceProgressTqdm=_Dummy,
-)
-_stub_module("psutil", cpu_percent=lambda interval=None: 0.0)
+def _load_unit_modules():
+    with isolated_imports() as (stub, load):
+        stub("interfaces.msg", DataOperationStatus=_DataOperationStatus, RecordingStatus=_RecordingStatus)
+        stub("interfaces.srv", RecordingCommand=_RecordingCommand, EditDataset=_EditDataset)
+        stub("cyclo_data.recorder.camera_info_snapshot", CameraInfoSnapshot=_Dummy)
+        stub("cyclo_data.recorder.camera_source", CameraSource=_Dummy)
+        stub("cyclo_data.recorder.rosbag_control", RosbagControl=_Dummy)
+        stub("cyclo_data.recorder.video_recorder", VideoRecorder=_Dummy)
 
-# Service tests do not create ROS subscriptions or writers. Restore the real
-# modules after import so the recorder tests can exercise their implementations.
-with pytest.MonkeyPatch.context() as _imports:
-    for _name, _class in (
-        ("camera_info_snapshot", "CameraInfoSnapshot"),
-        ("camera_source", "CameraSource"),
-        ("rosbag_control", "RosbagControl"),
-        ("transcoder", "TranscodeWorker"),
-        ("video_recorder", "VideoRecorder"),
-    ):
-        _module = ModuleType(f"cyclo_data.recorder.{_name}")
-        setattr(_module, _class, _Dummy)
-        _imports.setitem(sys.modules, _module.__name__, _module)
+        manager = load("cyclo_data.recorder.session_manager")
+        recording = load("cyclo_data.services.recording_service")
+        edit = load("cyclo_data.services.edit_service")
+        return manager, recording, edit.EditService
 
-    import cyclo_data.services.recording_service as recording_service_module  # noqa: E402
-    from cyclo_data.services.recording_service import RecordingService  # noqa: E402
-    from cyclo_data.services.edit_service import EditService  # noqa: E402
+
+session_manager, recording_service_module, EditService = _load_unit_modules()
+DataManager = session_manager.DataManager
+RecordingService = recording_service_module.RecordingService
+
+
+def test_unit_imports_restore_existing_modules_and_leave_missing_ones_absent(monkeypatch):
+    original = ModuleType("interfaces.msg")
+    original.RecordingStatus = object()
+    status = original.RecordingStatus
+    monkeypatch.setitem(sys.modules, original.__name__, original)
+    monkeypatch.delitem(sys.modules, "interfaces.srv", raising=False)
+    path = sys.path.copy()
+
+    _, recording, _ = _load_unit_modules()
+
+    assert recording.RecordingStatus is _RecordingStatus
+    assert sys.modules["interfaces.msg"] is original
+    assert original.RecordingStatus is status
+    assert "interfaces.srv" not in sys.modules
+    assert sys.path == path
 
 
 def _request(segment_index=0, tags=None, **attrs):
@@ -182,6 +162,7 @@ class _Logger:
 def _service_with_logger():
     logger = _Logger()
     service = RecordingService.__new__(RecordingService)
+    service._writers_stopped = False
     service._command_lock = RLock()
     from cyclo_data.services.command_receipts import CommandReceipts
     service._receipts = CommandReceipts()
@@ -191,6 +172,73 @@ def _service_with_logger():
     service._robot_type = 'ffw_sg2_rev1'
     service._node = SimpleNamespace(get_logger=lambda: logger)
     return service, logger
+
+
+@pytest.mark.parametrize("name", ["STOP_SEGMENT", "CANCEL_SEGMENT", "DISCARD_EPISODE"])
+def test_rejected_recording_logged_once_even_when_receipt_replayed(name):
+    from uuid import uuid4
+
+    service, logger = _service_with_logger()
+    service._data_manager = None
+    req = _request(command=getattr(_RecordingCommand.Request, name), robot_type='test',
+                   request_id=str(uuid4()))
+    req.task_info.task_num = '1'
+    reply = service._callback(req, SimpleNamespace())
+    assert not reply.success
+    assert not service._callback(req, SimpleNamespace()).success
+    req.command = _RecordingCommand.Request.GET_RESULT
+    assert not service._callback(req, SimpleNamespace()).success
+    assert len(logger.warnings) == 1
+    assert f'RecordingCommand.{name} rejected: {reply.message}' in logger.warnings[0]
+    assert f'request_id={req.request_id}' in logger.warnings[0]
+
+
+def test_idle_stop_is_not_reported_as_a_rejection():
+    service, logger = _service_with_logger()
+    service._data_manager = None
+    req = _request(command=_RecordingCommand.Request.STOP, robot_type='test')
+    req.task_info.task_num = '1'
+    assert service._callback(req, SimpleNamespace()).success
+    assert not logger.warnings and not logger.errors
+
+
+@pytest.mark.parametrize('failure', ['pool', 'submit'])
+def test_transcode_enqueue_failure_identifies_saved_episode(tmp_path, failure):
+    service, logger = _service_with_logger()
+    service._transcoder = Mock()
+    if failure == 'pool':
+        service._ensure_transcoder = Mock(side_effect=OSError('unavailable'))
+    else:
+        service._transcoder.submit.side_effect = RuntimeError('shutting down')
+    episode = tmp_path / 'task_MCAP' / '0'
+    with recording_service_module.recording_request('saved-id'):
+        service._submit_transcode(episode)
+    assert len(logger.errors) == 1
+    assert str(episode) in logger.errors[0]
+    assert f'service={service.SERVICE_NAME}' in logger.errors[0]
+    assert 'request_id=saved-id' in logger.errors[0]
+
+
+def test_background_transcode_uses_submitter_not_active_request(tmp_path):
+    service, logger = _service_with_logger()
+    logger.info = Mock()
+    service._transcoder = Mock()
+    episode = tmp_path / 'task_inference_MCAP' / '0'
+    with recording_service_module.recording_request('submit-id'):
+        service._submit_transcode(episode)
+    callback = service._transcoder.submit.call_args.kwargs['on_complete']
+    result = SimpleNamespace(success=True, episode_dir=episode, cameras_done=['cam'],
+                             elapsed_sec=1, encoder='test', cameras_failed={}, error='test error')
+    with recording_service_module.recording_request('other-id'):
+        callback(result)
+        result.success = False
+        callback(result)
+        service._on_transcode_done(result)
+    for message in [logger.info.call_args.args[0], logger.errors[0]]:
+        assert str(episode) in message and 'request_id=submit-id' in message
+        assert 'other-id' not in message
+    assert 'recovery=true' in logger.errors[1] and str(episode) in logger.errors[1]
+    assert 'request_id' not in logger.errors[1]
 
 
 @pytest.mark.parametrize('iteration', range(20))
@@ -481,8 +529,6 @@ def test_active_discard_drains_writers_but_does_not_persist_calibration(tmp_path
 
 
 def test_discard_missing_active_path_touches_neither_writers_nor_bag(tmp_path, monkeypatch):
-    from cyclo_data.recorder.session_manager import DataManager
-
     monkeypatch.chdir(tmp_path)
     sentinel = tmp_path / 'unrelated.mcap'
     sentinel.write_bytes(b'keep')
@@ -919,9 +965,6 @@ def test_cancel_segment_rejects_when_no_active_recording():
 
 def _episode_edit_services(tmp_path, monkeypatch, *, segments=1):
     """Exercise the real delete callback, filesystem scan, and status payload."""
-    from cyclo_data.recorder.session_manager import DataManager
-    from cyclo_data.recorder import session_manager
-
     root = tmp_path / "task"
     root.mkdir()
     for index in range(6):
@@ -1224,7 +1267,6 @@ def test_delete_resolves_alias_of_selected_task(tmp_path, monkeypatch):
 @pytest.mark.parametrize('fail_commit', [False, True])
 def test_final_save_does_not_need_another_browser_request(tmp_path, monkeypatch, fail_commit):
     from uuid import uuid4
-    from cyclo_data.recorder import session_manager
 
     _, service, dm, _, _ = _episode_edit_services(tmp_path, monkeypatch)
     dm._task_info = SimpleNamespace(task_type='record', task_num='1', task_name='demo')
