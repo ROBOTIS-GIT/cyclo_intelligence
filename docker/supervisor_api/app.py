@@ -20,7 +20,7 @@
 
 Thin FastAPI layer sitting between the UI (via nginx /api/) and:
   (a) the s6-rc service manager inside this container, for the ROS2
-      longruns (orchestrator / cyclo_data / web_video_server), and
+      longruns (orchestrator / cyclo_data), and
   (b) the host Docker daemon, for policy containers that ship
       out-of-image (lerobot — and groot once D10-groot lands).
 
@@ -145,7 +145,6 @@ _USER_SERVICES: tuple[str, ...] = (
     "orchestrator",
     "cyclo_data",
     "bt_node",
-    "web_video_server",
 )
 
 _BT_ROBOT_TYPE_FILE = "/run/cyclo_intelligence/bt_node_robot_type"

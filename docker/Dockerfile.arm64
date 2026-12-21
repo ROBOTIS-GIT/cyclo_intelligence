@@ -78,7 +78,6 @@ RUN apt-get update && apt-get install -y \
     "ros-${ROS_DISTRO}-rmw-zenoh-cpp=0.2.13-*" \
     "ros-${ROS_DISTRO}-zenoh-cpp-vendor=0.2.13-*" \
     ros-${ROS_DISTRO}-rosbridge-server \
-    ros-${ROS_DISTRO}-web-video-server \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep Node/npm available in the runtime image too. Cyclo is a research
@@ -125,7 +124,7 @@ RUN apt-get update && \
       ros-${ROS_DISTRO}-map-msgs && \
     rosdep update && \
     rosdep install -i \
-      --from-paths src src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder src/cyclo_intelligence/orchestrator/web_preview \
+      --from-paths src src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder \
       --rosdistro $ROS_DISTRO -y && \
     rm -rf /var/lib/apt/lists/*
 
@@ -163,6 +162,11 @@ RUN PIP_CONFIG_FILE=/dev/null pip install --no-cache-dir --break-system-packages
         psutil matplotlib pandas huggingface_hub 'httpcore>=1.0.9,<2' \
         mcap mcap-ros2-support pyarrow==24.0.0 \
         -r /opt/requirements-zenoh.txt pyyaml
+
+# Only web_preview gets these wheels on its Python path. Keep the ROS
+# and recorder environments independent of PyAV and the WebRTC stack.
+RUN PIP_CONFIG_FILE=/dev/null pip install --no-cache-dir --target=/opt/cyclo/preview \
+        -r src/cyclo_intelligence/orchestrator/requirements-preview.txt
 
 # Keep one source tree: Compose replaces it with the host checkout.
 # Model frameworks remain in their worker images.
@@ -207,7 +211,6 @@ RUN bash -c "source /opt/ros/${ROS_DISTRO}/setup.bash && \
       --symlink-install \
       --paths \
         src/cyclo_intelligence/orchestrator \
-        src/cyclo_intelligence/orchestrator/web_preview \
         src/cyclo_intelligence/cyclo_data \
         src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder \
         src/robotis_interfaces \
@@ -230,7 +233,7 @@ RUN { \
     echo ""; \
     echo "source /opt/ros/${ROS_DISTRO}/setup.bash"; \
     echo "source ${COLCON_WS}/install/setup.bash"; \
-    echo "alias cb='cd ${COLCON_WS} && colcon build --symlink-install --paths src/cyclo_intelligence/orchestrator src/cyclo_intelligence/orchestrator/web_preview src/cyclo_intelligence/cyclo_data src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder src/robotis_interfaces src/cyclo_intelligence/interfaces src/cyclo_intelligence/shared --cmake-args -DCMAKE_BUILD_TYPE=Release'"; \
+    echo "alias cb='cd ${COLCON_WS} && colcon build --symlink-install --paths src/cyclo_intelligence/orchestrator src/cyclo_intelligence/cyclo_data src/cyclo_intelligence/cyclo_data/recorder/rosbag_recorder src/robotis_interfaces src/cyclo_intelligence/interfaces src/cyclo_intelligence/shared --cmake-args -DCMAKE_BUILD_TYPE=Release'"; \
     echo "alias orchestrator='ros2 launch orchestrator orchestrator_bringup.launch.py'"; \
     echo "alias cyclo_data='ros2 run cyclo_data cyclo_data_node'"; \
     echo "alias cyclo_intelligence='ros2 launch orchestrator cyclo_intelligence_bringup.launch.py'"; \

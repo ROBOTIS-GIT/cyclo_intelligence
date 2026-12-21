@@ -1,7 +1,0 @@
-<library path="cyclo_web_preview">
-  <class name="cyclo_web_preview/stream/cyclo_preview"
-         type="cyclo_web_preview::PreviewFactory"
-         base_class_type="web_video_server::StreamerFactoryInterface">
-    <description>Scaled MJPEG preview directly from ROS compressed camera images.</description>
-  </class>
-</library>

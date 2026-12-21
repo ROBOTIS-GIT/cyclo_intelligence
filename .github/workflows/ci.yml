@@ -56,7 +56,6 @@ jobs:
           set -euo pipefail
           mkdir -p ros_ws/src
           ln -s "${GITHUB_WORKSPACE}/repo/orchestrator" ros_ws/src/orchestrator
-          ln -s "${GITHUB_WORKSPACE}/repo/orchestrator/web_preview" ros_ws/src/cyclo_web_preview
           ln -s "${GITHUB_WORKSPACE}/repo/cyclo_data" ros_ws/src/cyclo_data
           ln -s "${GITHUB_WORKSPACE}/repo/cyclo_data/recorder/rosbag_recorder" ros_ws/src/rosbag_recorder
           ln -s "${GITHUB_WORKSPACE}/repo/interfaces" ros_ws/src/interfaces
@@ -92,6 +91,8 @@ jobs:
             'pyarrow==24.0.0' \
             pytest \
             pyyaml
+          python3 -m pip install --no-cache-dir --target=/opt/cyclo/preview \
+            -r ros_ws/src/orchestrator/requirements-preview.txt
           # Match the NumPy 1.x-compatible PyArrow version in both Cyclo images.
           python3 -c 'import numpy, pandas, pyarrow; print(numpy.__version__, pandas.__version__, pyarrow.__version__)'
 
@@ -105,7 +106,6 @@ jobs:
             --symlink-install \
             --paths \
               src/orchestrator \
-              src/cyclo_web_preview \
               src/cyclo_data \
               src/rosbag_recorder \
               src/interfaces \
@@ -121,13 +121,13 @@ jobs:
           set -u
           colcon test \
             --paths \
-              src/cyclo_web_preview \
               src/cyclo_data \
               src/rosbag_recorder \
               src/interfaces \
               src/shared \
             --event-handlers console_cohesion+
           colcon test-result --verbose
+          PYTHONPATH="/opt/cyclo/preview:$PYTHONPATH" python3 src/orchestrator/test/test_web_preview.py
 
   python-tests:
     name: Python tests

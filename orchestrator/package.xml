@@ -24,7 +24,9 @@
   <depend>shared</depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-  <exec_depend>web_video_server</exec_depend>
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>libturbojpeg</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
   <exec_depend>rosbridge_suite</exec_depend>
   <exec_depend>image_transport_plugins</exec_depend>
   <!-- The data_processing tests exercise cyclo_data converters. -->

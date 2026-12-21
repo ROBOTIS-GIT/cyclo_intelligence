@@ -22,7 +22,7 @@ orchestrator/
 │   ├── orchestrator.launch.py          OrchestratorNode only.
 │   ├── orchestrator_bringup.launch.py  OrchestratorNode + rosbridge
 │   │                                   + rosbag_recorder +
-│   │                                   web_video_server.
+│   │                                   web_preview.
 │   └── bt_node.launch.py      BT node bringup.
 ├── bt/                        Behaviour Tree subsystem (bt_node process).
 │     ├── bt_core.py           NodeStatus, BTNode base classes.
@@ -102,32 +102,34 @@ orchestrator/
 
 ## Live camera previews
 
-The Record and Inference grids request `type=cyclo_preview` for every camera.
-The [web_preview](web_preview) plugin uses the incoming frame size, so camera
-names and robot settings do not select a resolution. It keeps the entire
-image, limits width to 640 pixels, and rounds the proportional height to the
-nearest pixel. For example, 1920×1080 becomes 640×360 and 800×600 becomes
-640×480. A 424×240 frame stays 424×240. The output is JPEG quality 60 at
-up to 15 Hz, including for images that already fit.
+Record and Inference use [web_preview](orchestrator/web_preview) for all live
+camera tiles. Each visible topic has a single software H.264 encoder (libx264)
+shared by its viewers. The target is 1,000 kbps per camera at up to 15 Hz.
+The preview fits the full image into a maximum width of 640 pixels. It keeps
+the aspect ratio, rounds to even dimensions for 4:2:0, and never enlarges
+the source. Examples include 1280×720 → 640×360, 640×480 → 640×480 and
+424×240 → 424×240. Recording and inference keep their original ROS inputs.
 
-The plugin prefers the existing compressed transport and can also read
-raw `sensor_msgs/Image` topics. Where possible TurboJPEG decodes directly
-at the target scale in YUV. For intermediate sizes it decodes at the
-smallest supported scale covering the target and resizes the full frame.
-Each visible tile has its own encoder. Recording and inference continue to
-consume the original camera topics.
+The node reads compressed or raw ROS image topics. For compatible JPEGs it
+decodes directly to planar YUV at the smallest suitable scale. Only the
+newest pending frame is kept. Closing or hiding the last tile for a topic
+releases its subscription and encoder. A stalled tile reconnects automatically
+using the same WebRTC path.
 
-The core image builds the nested `cyclo_web_preview` package with
-`libturbojpeg` and `web_video_server` 3.1 or later. Rebuild the core image
-and UI together when installing the plugin. For a local ROS workspace,
-include `orchestrator/web_preview` explicitly in both `rosdep install --from-paths`
-and `colcon build --paths`, source the workspace, then restart the video
-server. Verify that the server loads `cyclo_web_preview/stream/cyclo_preview`
-and that the browser requests `type=cyclo_preview`.
+Rebuild the core image and UI together. For a local Jazzy workspace, install
+the package dependencies with rosdep and install the preview wheels with
+`python3 -m pip install --target=/opt/cyclo/preview -r orchestrator/requirements-preview.txt`
+in a writable environment. Rebuild and source the workspace, then run
+`ros2 launch orchestrator orchestrator_bringup.launch.py`. The launch action
+adds the wheel directory only to the preview process.
 
-On a server without the plugin, the grid tries stock MJPEG at quality 60
-without forcing dimensions, then the original transport. These compatibility
-paths do not enforce the preview size and rate limits.
+The browser needs H.264 WebRTC support and direct UDP connectivity to the
+robot. Both nginx and the local React development server forward
+`POST /webrtc/offer` to the loopback signaling listener
+(`CYCLO_WEB_VIDEO_SERVER_PORT`, normally 7085). The browser only contacts the
+UI for signaling. Video flows directly between peers on negotiated UDP ports.
+There is no external relay. Forwarding the UI port alone cannot carry video
+across a network that blocks these connections.
 
 ## BT node lifecycle
 

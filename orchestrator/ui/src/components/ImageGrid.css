@@ -259,3 +259,17 @@
   border: 1px dashed #6b7280;
   border-radius: 0;
 }
+
+.image-grid-stream-status {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  text-align: center;
+  color: #e5e7eb;
+  background: #111827;
+  font-size: 13px;
+  pointer-events: none;
+}

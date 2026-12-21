@@ -33,12 +33,14 @@ sed -i -E "/location = \/api\/navigation\/topics\/ws/,/}/ s#proxy_pass http://12
 sed -i -E "/location \\/data-api\\//,/}/ s#proxy_pass http://127\\.0\\.0\\.1:[0-9]+/#proxy_pass http://127.0.0.1:${VIDEO_SERVER_PORT}/#" \
     /etc/nginx/conf.d/default.conf
 
+sed -i -E "/location = \/webrtc\/offer/,/}/ s#proxy_pass http://127\.0\.0\.1:[0-9]+/offer;#proxy_pass http://127.0.0.1:${WEB_VIDEO_SERVER_PORT}/offer;#" \
+    /etc/nginx/conf.d/default.conf
+
 cat > /usr/share/nginx/html/cyclo-config.js <<EOF
 window.__CYCLO_CONFIG__ = Object.freeze({
   uiPort: ${UI_PORT},
   rosbridgePort: ${ROSBRIDGE_PORT},
   videoServerPort: ${VIDEO_SERVER_PORT},
-  webVideoServerPort: ${WEB_VIDEO_SERVER_PORT},
   supervisorApiPort: ${SUPERVISOR_API_PORT},
 });
 EOF

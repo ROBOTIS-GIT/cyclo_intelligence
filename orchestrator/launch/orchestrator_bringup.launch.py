@@ -23,7 +23,7 @@ from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
-from shared.recording_contract import MANUAL_RECORDING, INFERENCE_RECORDING
+from shared.recording_contract import INFERENCE_RECORDING, MANUAL_RECORDING
 
 
 def _env_int(name, default):
@@ -80,13 +80,20 @@ def generate_launch_description():
         ],
     )
 
-    # web_video_server node
-    web_video_server_node = Node(
-        package='web_video_server',
-        executable='web_video_server',
-        name='web_video_server',
+    # Isolate the codec and WebRTC wheels from recording, inference and rosbridge.
+    preview_node = Node(
+        package='orchestrator',
+        executable='web_preview',
+        name='web_preview',
         output='screen',
-        parameters=[{'port': web_video_server_port}]
+        parameters=[{'port': web_video_server_port}],
+        additional_env={
+            'OPENBLAS_NUM_THREADS': '1',
+            'PYTHONPATH': os.pathsep.join(filter(None, [
+                '/opt/cyclo/preview', os.environ.get('PYTHONPATH')])),
+        },
+        respawn=True,
+        respawn_delay=1.0,
     )
 
     return LaunchDescription([
@@ -94,5 +101,5 @@ def generate_launch_description():
         rosbridge_websocket_node,
         rosbag_recorder_node,
         inference_rosbag_recorder_node,
-        web_video_server_node
+        preview_node
     ])

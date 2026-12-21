@@ -17,17 +17,11 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import useDocumentVisible from '../hooks/useDocumentVisible';
 import { MdAdd, MdClose, MdRotate90DegreesCw, MdOpenInFull } from 'react-icons/md';
-import { useSelector } from 'react-redux';
-import { CYCLO_WEB_VIDEO_SERVER_PORT } from '../config/runtimeConfig';
+import { startWebRtcPreview } from './webrtcPreview';
 import './ImageGrid.css';
 
-// The preview server derives the output size from each frame. Never give a
-// legacy server fixed dimensions: it would stretch or enlarge smaller images.
-const streamFormats = [
-  'type=cyclo_preview',
-  'type=mjpeg&quality=60&default_transport=compressed&qos_profile=sensor_data',
-  'type=ros_compressed&quality=60&default_transport=compressed',
-];
+// Keep WebRTC connected across short scroll and resize transitions.
+const OFFSCREEN_GRACE_MS = 200;
 
 const normalizeRotationDegrees = (value) => {
   const numeric = Number(value);
@@ -51,7 +45,7 @@ export default function ImageGridCell({
   dropTarget = false,
 }) {
   const rotation = normalizeRotationDegrees(rotationDegrees);
-  const rosHost = useSelector((state) => state.ros.rosHost);
+  const [streamStatus, setStreamStatus] = useState('');
   const containerRef = useRef(null);
   const documentVisible = useDocumentVisible();
   const [inViewport, setInViewport] = useState(() => typeof IntersectionObserver === 'undefined');
@@ -65,11 +59,19 @@ export default function ImageGridCell({
 
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') return undefined;
-    const observer = new IntersectionObserver(([entry]) => {
-      setInViewport(entry.isIntersecting);
+    let pendingHide;
+    const observer = new IntersectionObserver((entries) => {
+      // A single tile can leave and re-enter before the observer delivers its batch.
+      const latest = entries[entries.length - 1];
+      clearTimeout(pendingHide);
+      if (latest.isIntersecting) setInViewport(true);
+      else pendingHide = setTimeout(() => setInViewport(false), OFFSCREEN_GRACE_MS);
     });
     observer.observe(containerRef.current);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      clearTimeout(pendingHide);
+    };
   }, []);
 
   // Geometry only: neither rotation nor ResizeObserver can restart the stream.
@@ -79,8 +81,8 @@ export default function ImageGridCell({
       const img = imageRef.current;
       if (!img) return;
       const { width, height } = container.getBoundingClientRect();
-      const naturalWidth = img.naturalWidth;
-      const naturalHeight = img.naturalHeight;
+      const naturalWidth = img.videoWidth;
+      const naturalHeight = img.videoHeight;
       img.style.transform = `translate(-50%, -50%) rotate(${rotation}deg)`;
       if (!naturalWidth || !naturalHeight || !width || !height) return;
       // Fit the rotated natural bounds, not an assumed camera aspect ratio.
@@ -104,80 +106,33 @@ export default function ImageGridCell({
   useEffect(() => {
     if (!hasTopic || !streamActive) return;
     const container = containerRef.current;
-    let cancelled = false;
-    let retryTimer;
-    let firstFrameTimer;
-    let retries = 0;
-    let format = 0;
-    let receivedFrame = false;
-
-    const removeImage = () => {
-      clearTimeout(firstFrameTimer);
-      const img = imageRef.current;
-      if (!img) return;
-      img.onerror = null;
-      img.onload = null;
-      img.src = '';
-      img.remove();
+    const video = document.createElement('video');
+    video.className = 'image-grid-stream';
+    video.setAttribute('aria-label', topic);
+    video.autoplay = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.draggable = false;
+    video.disablePictureInPicture = true;
+    video.style.objectFit = 'contain';
+    video.onresize = () => {
+      if (imageRef.current !== video || !video.videoWidth) return;
+      imageSizeCallback.current?.(topic, video.videoWidth, video.videoHeight);
+      fitImageRef.current();
+    };
+    imageRef.current = video;
+    container.appendChild(video);
+    setStreamStatus('');
+    const disconnect = startWebRtcPreview(video, topic, setStreamStatus);
+    const stop = () => {
+      video.onresize = null;
+      disconnect();
+      video.remove();
       imageRef.current = null;
     };
-    const stopStream = () => {
-      cancelled = true;
-      clearTimeout(retryTimer);
-      removeImage();
-    };
-    stopStreamRef.current = stopStream;
-
-    const createImage = () => {
-      if (cancelled) return;
-      removeImage();
-      const img = document.createElement('img');
-      img.alt = topic;
-      img.draggable = false;
-      img.className = 'image-grid-stream';
-      img.style.objectFit = 'contain';
-      img.onload = () => {
-        if (cancelled || imageRef.current !== img) return;
-        clearTimeout(firstFrameTimer);
-        receivedFrame = true;
-        retries = 0;
-        clearTimeout(retryTimer);
-        retryTimer = undefined;
-        imageSizeCallback.current?.(topic, img.naturalWidth, img.naturalHeight);
-        fitImageRef.current();
-      };
-      img.onerror = () => {
-        if (cancelled || imageRef.current !== img || retryTimer !== undefined || retries >= 5) return;
-        if (!receivedFrame && format + 1 < streamFormats.length) {
-          format += 1;
-          createImage();
-          return;
-        }
-        const delay = Math.min(1000 * (2 ** retries), 8000);
-        retries += 1;
-        retryTimer = setTimeout(() => {
-          retryTimer = undefined;
-          if (!receivedFrame) format = 0;
-          createImage();
-        }, delay);
-      };
-      imageRef.current = img;
-      container.appendChild(img);
-      fitImageRef.current();
-      // web_video_server requires literal slashes and the base image topic.
-      const streamTopic = topic.endsWith('/compressed') ? topic.slice(0, -11) : topic;
-      // On a compressed-only graph the stock server can close an empty
-      // multipart response without Chrome firing an image error.
-      if (!receivedFrame && streamFormats[format].startsWith('type=mjpeg&')) {
-        firstFrameTimer = setTimeout(() => {
-          if (!img.naturalWidth) img.onerror?.();
-        }, 2000);
-      }
-      img.src = `http://${rosHost}:${CYCLO_WEB_VIDEO_SERVER_PORT}/stream?${streamFormats[format]}&topic=${streamTopic}&t=${Date.now()}`;
-    };
-    createImage();
-    return stopStream;
-  }, [topic, hasTopic, streamActive, rosHost]);
+    stopStreamRef.current = stop;
+    return stop;
+  }, [topic, hasTopic, streamActive]);
 
   return (
     <div className={`image-grid-cell${dropTarget ? ' image-grid-drop-target' : ''}`} data-cell-idx={idx} data-camera-topic={topic} style={style}>
@@ -210,6 +165,9 @@ export default function ImageGridCell({
         tabIndex={hasTopic && dragHandleProps ? 0 : undefined}
         aria-label={hasTopic && dragHandleProps ? `Move camera ${idx + 1}` : undefined}
         {...(hasTopic ? dragHandleProps : {})}>
+        {hasTopic && streamActive && streamStatus && (
+          <span className="image-grid-stream-status" role="status">{streamStatus}</span>
+        )}
         {!hasTopic && (
           <button
             type="button"

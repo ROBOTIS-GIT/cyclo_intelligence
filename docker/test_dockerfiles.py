@@ -58,7 +58,7 @@ def test_arm64_build_pip_ignores_inherited_index_configuration():
         for line in contents.splitlines()
         if line.startswith("RUN ") and "pip install" in line
     ]
-    assert len(commands) == 3
+    assert len(commands) == 4
     for command in commands:
         result = subprocess.run(
             ["bash", "-c", 'pip() { printf "%s" "$PIP_CONFIG_FILE"; }; ' + command],
@@ -388,7 +388,7 @@ def test_cyclo_runtime_ports_avoid_physical_ai_defaults():
     assert "uiPort: 7080" in ui_config
     assert "rosbridgePort: 7090" in ui_config
     assert "videoServerPort: 7082" in ui_config
-    assert "webVideoServerPort: 7085" in ui_config
+    assert "webVideoServerPort" not in ui_config
     assert "supervisorApiPort: 7100" in ui_config
 
     for old_default in (
@@ -433,13 +433,16 @@ def test_nginx_runtime_port_rewrite_keeps_data_api_on_video_server():
                 "CYCLO_UI_PORT": "7080",
                 "CYCLO_ROSBRIDGE_PORT": "7090",
                 "CYCLO_VIDEO_SERVER_PORT": "7082",
-                "CYCLO_WEB_VIDEO_SERVER_PORT": "7085",
+                "CYCLO_WEB_VIDEO_SERVER_PORT": "17885",
                 "CYCLO_SUPERVISOR_API_PORT": "7100",
             },
         )
 
         rewritten = conf_path.read_text()
         assert "listen 7080;" in rewritten
+        assert "location = /webrtc/offer" in rewritten
+        assert "proxy_pass http://127.0.0.1:17885/offer;" in rewritten
+        assert "proxy_set_header Host $http_host;" in rewritten
         assert "location /api/" in rewritten
         assert "proxy_pass http://127.0.0.1:7100/;" in rewritten
         assert "location /data-api/" in rewritten

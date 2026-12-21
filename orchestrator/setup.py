@@ -49,6 +49,7 @@ packages = [
     f'{package_name}.internal.file_browser',
     f'{package_name}.timer',
     f'{package_name}.training',
+    f'{package_name}.web_preview',
 ]
 
 
@@ -113,6 +114,7 @@ setup(
         'console_scripts': [
             'orchestrator_node = orchestrator.orchestrator_node:main',
             'bt_node = orchestrator.bt.bt_node:main',
+            'web_preview = orchestrator.web_preview.server:main',
         ],
     },
 )
