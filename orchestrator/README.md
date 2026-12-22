@@ -129,7 +129,8 @@ in a writable environment. Rebuild and source the workspace, then run
 adds the wheel directory only to the preview process.
 
 The browser needs H.264 WebRTC support and direct UDP connectivity to the
-robot. Each visible tile opens a same-origin WebSocket at `/webrtc/offer`.
+robot. Each visible tile opens a WebSocket at `/webrtc/offer` on the robot's
+UI port. The built-in UI uses its own origin by default.
 The socket carries a single SDP offer and answer and stays open for the
 lifetime of the tile. Closing it cancels pending negotiation or releases
 the connected peer. The server closes sockets that send no offer within
@@ -144,6 +145,43 @@ those pages after deployment to use the new connection cleanup.
 Video flows directly between peers on negotiated UDP ports.
 There is no external relay. Forwarding the UI port alone cannot carry video
 across a network that blocks these connections.
+
+### Receiving cameras in another web UI
+
+Copy [webrtcPreview.js](ui/src/components/webrtcPreview.js) into your UI.
+Pass the robot's UI origin as the fourth argument. The client opens the
+WebSocket directly to the robot. The external UI only serves static files.
+
+```html
+<video id="camera" autoplay muted playsinline></video>
+<script type="module">
+  import { startWebRtcPreview } from './webrtcPreview.js';
+  const stop = startWebRtcPreview(
+    document.querySelector('#camera'),
+    '/camera1/image_raw/compressed',
+    message => console.log(message || 'Streaming'),
+    'http://192.168.1.10:7080'
+  );
+  window.addEventListener('pagehide', stop, { once: true });
+</script>
+```
+
+Use the actual robot address and ROS image topic. Call `stop()` when
+removing a tile or switching topics. Use HTTPS and WSS together if your
+page uses HTTPS. The preview process still listens only on loopback.
+
+The WebSocket accepts the Cyclo UI origin, HTTP(S) pages served on
+`localhost`, `127.0.0.1`, or `[::1]`, and pages served on the browser
+PC's own private IP as seen by the robot. These local pages can use any
+port. The built-in reverse proxy overwrites `X-Real-IP` with the address
+of the connecting client. Files opened with `file://` have no accepted
+HTTP origin. For a UI hosted elsewhere, set `CYCLO_WEB_PREVIEW_ORIGINS`
+on the robot to comma-separated exact origins such as
+`https://viewer.example.org,http://lab.local:5173` and restart the preview
+service with the updated environment. Omit paths and trailing slashes.
+Origin checks are a browser safeguard. Restrict network access to trusted
+clients since this endpoint does not authenticate users. Legacy POST
+signaling remains same-origin.
 
 ## BT node lifecycle
 

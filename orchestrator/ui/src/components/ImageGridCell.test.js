@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Provider } from 'react-redux';
 import ImageGridCell from './ImageGridCell';
 import ImageGrid from './ImageGrid';
+import { startWebRtcPreview } from './webrtcPreview';
 import rosReducer from '../features/ros/rosSlice';
 import { useRosServiceCaller } from '../hooks/useRosServiceCaller';
 import { requestSupervisorApi } from '../features/missionCanvas/lib/btNodeApi';
@@ -335,6 +336,30 @@ test.each([
   update({ isActive: false });
   expect(socket.close).toHaveBeenCalledTimes(1);
   expect(peer.close).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['http://192.168.1.15:7080', 'ws://192.168.1.15:7080/webrtc/offer'],
+  ['https://robot.local/', 'wss://robot.local/webrtc/offer'],
+  ['wss://robot.local:8443/webrtc/offer', 'wss://robot.local:8443/webrtc/offer'],
+])('standalone UI reconnects to %s without a local proxy', async (robotUrl, endpoint) => {
+  offers.mockResolvedValue({ type: 'offer', sdp: 'sdp' });
+  const stop = startWebRtcPreview(document.createElement('video'), '/cam', jest.fn(), robotUrl);
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  sockets[0].onclose();
+  jest.advanceTimersByTime(1000);
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  expect(sockets.map(socket => socket.url)).toEqual([endpoint, endpoint]);
+  stop();
+  expect(sockets[1].close).toHaveBeenCalledTimes(1);
+});
+
+test('invalid standalone targets do not open peers', () => {
+  for (const target of ['file:///camera', 'http://robot/api/', 'ws://user@robot/']) {
+    expect(() => startWebRtcPreview(document.createElement('video'), '/a', jest.fn(), target))
+      .toThrow(TypeError);
+  }
+  expect(peers).toHaveLength(0);
 });
 
 test('hiding a tile before or during negotiation cancels only its own socket', async () => {

@@ -5,6 +5,7 @@
 
 import array
 import asyncio
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -202,6 +203,43 @@ class SignalingTests(unittest.IsolatedAsyncioTestCase):
         socket = await self.client.ws_connect('/offer', headers=self.headers)
         self.addAsyncCleanup(socket.close)
         return socket
+
+    async def test_standalone_ui_direct_signaling(self):
+        offer = await self.make_offer()
+        for origin in ('http://localhost:3000', 'http://127.0.0.1:5173', 'http://[::1]:5173',
+                       'http://192.168.1.20:3000'):
+            headers = {'Origin': origin, 'X-Real-IP': '192.168.1.20'}
+            async with self.client.ws_connect('/offer', headers=headers) as ws:
+                await ws.send_json(offer)
+                self.assertEqual((await ws.receive_json())['type'], 'answer')
+            response = await self.client.post('/offer', json=offer, headers=headers)
+            self.assertEqual(response.status, 403)
+
+    async def test_standalone_ui_rejects_unrelated_or_missing_origins(self):
+        for origin in (None, 'null', 'http://192.168.1.21:3000', 'https://localhost.example.org',
+                       'http://other@localhost', 'http://localhost:65536', 'file://localhost',
+                       'http://localhost:3000/path', 'http://[::1'):
+            headers = {'X-Real-IP': '192.168.1.20'}
+            if origin is not None:
+                headers['Origin'] = origin
+            with self.assertRaises(WSServerHandshakeError) as failure:
+                await self.client.ws_connect('/offer', headers=headers)
+            self.assertEqual(failure.exception.status, 403)
+        self.node.create_subscription.assert_not_called()
+
+    async def test_additional_preview_origins_are_exact(self):
+        with patch.dict(os.environ, CYCLO_WEB_PREVIEW_ORIGINS='https://ui.example.org, http://lab:3000'):
+            client = TestClient(TestServer(create_app(self.node)))
+        self.addAsyncCleanup(client.close)
+        await client.start_server()
+        for origin in ('https://ui.example.org', 'http://lab:3000'):
+            async with client.ws_connect('/offer', headers={'Origin': origin}) as ws:
+                await ws.send_json(await self.make_offer())
+                self.assertEqual((await ws.receive_json())['type'], 'answer')
+        for origin in ('http://lab:3001', 'http://ui.example.org', 'https://ui.example.org.other'):
+            with self.assertRaises(WSServerHandshakeError) as failure:
+                await client.ws_connect('/offer', headers={'Origin': origin})
+            self.assertEqual(failure.exception.status, 403)
 
     async def test_socket_validates_origin_and_offer(self):
         with self.assertRaises(WSServerHandshakeError) as failure:

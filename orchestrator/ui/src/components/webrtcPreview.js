@@ -5,7 +5,19 @@ const START_TIMEOUT = 8000;
 // Allow two keyframe intervals before declaring a live tile stalled.
 const FRAME_TIMEOUT = 2000;
 
-async function negotiate(peer, topic, signal, failed) {
+function previewEndpoint(robotUrl) {
+  const url = new URL(robotUrl);
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
+      || url.username || url.password || url.search || url.hash
+      || !['/', '/webrtc/offer'].includes(url.pathname)) {
+    throw new TypeError('Expected a Cyclo UI origin or WebSocket offer URL');
+  }
+  url.protocol = ['https:', 'wss:'].includes(url.protocol) ? 'wss:' : 'ws:';
+  url.pathname = '/webrtc/offer';
+  return url.href;
+}
+
+async function negotiate(peer, topic, signal, failed, endpoint) {
   peer.addTransceiver('video', { direction: 'recvonly' });
   const offer = await peer.createOffer();
   if (signal.aborted) return;
@@ -23,8 +35,7 @@ async function negotiate(peer, topic, signal, failed) {
   if (signal.aborted) return;
   // Keep signaling open for the lifetime of this tile. Closing the tab also
   // drops the socket when the browser skips React cleanup or pagehide.
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(`${protocol}//${window.location.host}/webrtc/offer`);
+  const socket = new WebSocket(endpoint);
   signal.addEventListener('abort', () => socket.close(), { once: true });
   socket.onerror = socket.onclose = failed;
   socket.onopen = () => {
@@ -45,7 +56,9 @@ async function negotiate(peer, topic, signal, failed) {
 
 // One receive-only connection per visible tile. Retrying a stalled camera
 // must never start a second encoder or change the streaming format.
-export function startWebRtcPreview(video, topic, onStatus) {
+// Standalone UIs can pass the robot's UI origin as the fourth argument.
+export function startWebRtcPreview(video, topic, onStatus, robotUrl = window.location.origin) {
+  const endpoint = previewEndpoint(robotUrl);
   const codecs = window.RTCRtpReceiver?.getCapabilities?.('video')?.codecs;
   if (!window.RTCPeerConnection || (codecs && !codecs.some(c => c.mimeType === 'video/H264'))) {
     onStatus('H.264 video is unavailable in this browser');
@@ -112,7 +125,7 @@ export function startWebRtcPreview(video, topic, onStatus) {
       peer.onconnectionstatechange = () => {
         if (['failed', 'closed'].includes(peer.connectionState)) failed();
       };
-      negotiate(peer, topic, signal, failed).catch(failed);
+      negotiate(peer, topic, signal, failed, endpoint).catch(failed);
     } catch {
       failed();
     }
