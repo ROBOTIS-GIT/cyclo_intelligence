@@ -7,7 +7,7 @@ import asyncio
 import threading
 from time import monotonic
 
-from aiohttp import web
+from aiohttp import web, WSMsgType
 from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCRtpSender
 from aiortc import RTCSessionDescription
 from aiortc.exceptions import OperationError
@@ -23,6 +23,8 @@ from sensor_msgs.msg import CompressedImage, Image
 from .encoder import CLOCK, Encoder, FPS
 
 MAX_PEERS = 16
+MAX_SIGNAL_BYTES = 64 * 1024
+OFFER_TIMEOUT = 5
 
 
 def resolve_topic(graph, topic):
@@ -173,10 +175,39 @@ def _validate_offer(data):
     return sdp
 
 
+def _check_origin(request):
+    if request.headers.get('Origin') not in (f'http://{request.host}', f'https://{request.host}'):
+        raise web.HTTPForbidden()
+
+
+async def _serve_socket(socket, reserve):
+    # A receive timeout restarts on each pong. An idle browser must still
+    # release its slot even when it responds to every heartbeat.
+    async with asyncio.timeout(OFFER_TIMEOUT):
+        message = await socket.receive()
+    if message.type != WSMsgType.TEXT:
+        return
+    answer, close = reserve(message.json(), socket)
+
+    # The client sends exactly one offer. Watch for departure even while
+    # setRemoteDescription is still resolving ICE candidates.
+    departed = asyncio.create_task(socket.receive())
+    pending = asyncio.create_task(answer())
+    try:
+        done, _ = await asyncio.wait((departed, pending), return_when=asyncio.FIRST_COMPLETED)
+        if departed not in done:
+            await socket.send_json(pending.result())
+            await departed
+    finally:
+        pending.cancel()
+        departed.cancel()
+        await asyncio.gather(pending, departed, return_exceptions=True)
+        await close()
+
+
 def create_app(node):
-    # The browser posts through the same nginx origin as the UI. No external
-    # signaling port, ICE relay or camera-specific configuration is required.
-    peers = set()
+    peers = {}
+    sockets = set()
     cameras = {}
     codecs = [
         c for c in RTCRtpSender.getCapabilities('video').codecs
@@ -185,32 +216,30 @@ def create_app(node):
     if not codecs:
         raise RuntimeError('H.264 constrained baseline is unavailable')
 
-    async def offer(request):
-        origin = request.headers.get('Origin')
-        if origin not in (f'http://{request.host}', f'https://{request.host}'):
-            raise web.HTTPForbidden()
-        if request.content_type != 'application/json':
-            raise web.HTTPUnsupportedMediaType()
-        try:
-            data = await request.json()
-        except ValueError as exc:
-            raise web.HTTPBadRequest() from exc
-        # Check capacity after the last request-body await, before reserving a peer.
+    def reserve(data, socket=None):
+        # Both signaling paths share the cap. No await between check and reservation.
         if len(peers) >= MAX_PEERS:
             raise web.HTTPServiceUnavailable()
         sdp = _validate_offer(data)
         source = resolve_topic(dict(node.get_topic_names_and_types()), data.get('topic'))
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        peers.add(pc)
         track = PreviewTrack(cameras, node, *source)
 
         async def close():
             if pc in peers:
-                peers.remove(pc)
+                del peers[pc]
+                sockets.discard(socket)
                 timeout.cancel()
                 track.stop()
                 await pc.close()
+                # aiortc leaves a bound callback on the stopped DTLS transport.
+                # Release the closed peer and its stream state immediately.
+                for sender in pc.getSenders():
+                    sender.transport.remove_all_listeners('statechange')
+                if socket is not None:
+                    await socket.close()
 
+        peers[pc] = close
         # Expire abandoned SDP exchanges even if ICE never reports a failure.
         timeout = asyncio.get_running_loop().call_later(12, lambda: asyncio.create_task(close()))
 
@@ -221,14 +250,51 @@ def create_app(node):
             elif pc.connectionState in ('failed', 'closed'):
                 await close()
 
-        try:
+        async def answer():
             async with asyncio.timeout(8):
                 transceiver = pc.addTransceiver(track, direction='sendonly')
                 transceiver.setCodecPreferences(codecs)
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type='offer'))
                 await pc.setLocalDescription(await pc.createAnswer())
-                answer = pc.localDescription
-                return web.json_response({'sdp': answer.sdp, 'type': answer.type})
+                reply = pc.localDescription
+                return {'sdp': reply.sdp, 'type': reply.type}
+
+        return answer, close
+
+    async def preview(request):
+        _check_origin(request)
+        if len(sockets) >= MAX_PEERS or len(peers) >= MAX_PEERS:
+            raise web.HTTPServiceUnavailable()
+        # The socket owns just this tile, including before ICE connects.
+        # Ping/pong bounds cleanup if a network outage hides the TCP close.
+        # Return the slot before acknowledging the close handshake.
+        socket = web.WebSocketResponse(
+            autoclose=False, heartbeat=4, timeout=1, max_msg_size=MAX_SIGNAL_BYTES, compress=False)
+        sockets.add(socket)
+        try:
+            await socket.prepare(request)
+            try:
+                await _serve_socket(socket, reserve)
+            except (ValueError, OperationError, web.HTTPException, TimeoutError):
+                await socket.close(code=1008)
+            except ConnectionError:
+                pass
+            return socket
+        finally:
+            sockets.discard(socket)
+
+    async def offer(request):
+        # Keep the previous POST contract for clients using an older UI build.
+        _check_origin(request)
+        if request.content_type != 'application/json':
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            data = await request.json()
+        except ValueError as exc:
+            raise web.HTTPBadRequest() from exc
+        answer, close = reserve(data)
+        try:
+            return web.json_response(await answer())
         except (ValueError, OperationError) as exc:
             await close()
             raise web.HTTPBadRequest() from exc
@@ -237,9 +303,11 @@ def create_app(node):
             raise
 
     async def shutdown(app):
-        await asyncio.gather(*(pc.close() for pc in list(peers)))
+        await asyncio.gather(*(close() for close in list(peers.values())))
+        await asyncio.gather(*(socket.close() for socket in list(sockets) if socket.prepared))
 
-    app = web.Application(client_max_size=64 * 1024)
+    app = web.Application(client_max_size=MAX_SIGNAL_BYTES)
+    app.router.add_get('/offer', preview, allow_head=False)
     app.router.add_post('/offer', offer)
     app.on_shutdown.append(shutdown)
     return app

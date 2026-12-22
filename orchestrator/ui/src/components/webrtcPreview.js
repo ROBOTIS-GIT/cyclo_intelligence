@@ -5,13 +5,13 @@ const START_TIMEOUT = 8000;
 // Allow two keyframe intervals before declaring a live tile stalled.
 const FRAME_TIMEOUT = 2000;
 
-async function negotiate(peer, topic, signal) {
+async function negotiate(peer, topic, signal, failed) {
   peer.addTransceiver('video', { direction: 'recvonly' });
   const offer = await peer.createOffer();
   if (signal.aborted) return;
   await peer.setLocalDescription(offer);
   if (signal.aborted) return;
-  // One request per connection, including all local ICE candidates.
+  // Send one offer with all local ICE candidates.
   if (peer.iceGatheringState !== 'complete') {
     await new Promise((resolve) => {
       peer.onicegatheringstatechange = () => {
@@ -21,15 +21,26 @@ async function negotiate(peer, topic, signal) {
     });
   }
   if (signal.aborted) return;
-  const response = await fetch('/webrtc/offer', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ topic, type: 'offer', sdp: peer.localDescription.sdp }),
-    signal,
-  });
-  if (!response.ok) throw new Error('Camera signaling failed');
-  const answer = await response.json();
-  if (!signal.aborted) await peer.setRemoteDescription(answer);
+  // Keep signaling open for the lifetime of this tile. Closing the tab also
+  // drops the socket when the browser skips React cleanup or pagehide.
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(`${protocol}//${window.location.host}/webrtc/offer`);
+  signal.addEventListener('abort', () => socket.close(), { once: true });
+  socket.onerror = socket.onclose = failed;
+  socket.onopen = () => {
+    if (!signal.aborted) {
+      socket.send(JSON.stringify({ topic, type: 'offer', sdp: peer.localDescription.sdp }));
+    }
+  };
+  socket.onmessage = async ({ data }) => {
+    if (signal.aborted) return;
+    socket.onmessage = null;
+    try {
+      await peer.setRemoteDescription(JSON.parse(data));
+    } catch {
+      failed();
+    }
+  };
 }
 
 // One receive-only connection per visible tile. Retrying a stalled camera
@@ -101,7 +112,7 @@ export function startWebRtcPreview(video, topic, onStatus) {
       peer.onconnectionstatechange = () => {
         if (['failed', 'closed'].includes(peer.connectionState)) failed();
       };
-      negotiate(peer, topic, signal).catch(failed);
+      negotiate(peer, topic, signal, failed).catch(failed);
     } catch {
       failed();
     }

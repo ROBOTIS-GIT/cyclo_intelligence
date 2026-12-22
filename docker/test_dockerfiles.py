@@ -442,7 +442,11 @@ def test_nginx_runtime_port_rewrite_keeps_data_api_on_video_server():
         assert "listen 7080;" in rewritten
         assert "location = /webrtc/offer" in rewritten
         assert "proxy_pass http://127.0.0.1:17885/offer;" in rewritten
-        assert "proxy_set_header Host $http_host;" in rewritten
+        signaling = rewritten.split("location = /webrtc/offer", 1)[1].split("}", 1)[0]
+        assert "proxy_set_header Host $http_host;" in signaling
+        assert "proxy_http_version 1.1;" in signaling
+        assert "proxy_set_header Upgrade $http_upgrade;" in signaling
+        assert 'proxy_set_header Connection "upgrade";' in signaling
         assert "location /api/" in rewritten
         assert "proxy_pass http://127.0.0.1:7100/;" in rewritten
         assert "location /data-api/" in rewritten

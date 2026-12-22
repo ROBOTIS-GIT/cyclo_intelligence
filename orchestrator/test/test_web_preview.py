@@ -8,9 +8,9 @@ import asyncio
 import unittest
 from unittest.mock import Mock, patch
 
-from aiohttp import web
+from aiohttp import web, WSMsgType, WSServerHandshakeError
 from aiohttp.test_utils import TestClient, TestServer
-from aiortc import RTCConfiguration, RTCPeerConnection
+from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
 import av
 import cv2
@@ -190,12 +190,138 @@ class SignalingTests(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.headers = {'Origin': str(self.client.make_url('/')).rstrip('/')}
 
-    async def make_offer(self, kind='video'):
-        receiver = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        self.addAsyncCleanup(receiver.close)
+    async def make_offer(self, kind='video', receiver=None):
+        if receiver is None:
+            receiver = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+            self.addAsyncCleanup(receiver.close)
         receiver.addTransceiver(kind, direction='recvonly')
         await receiver.setLocalDescription(await receiver.createOffer())
         return {'topic': '/a', 'sdp': receiver.localDescription.sdp, 'type': 'offer'}
+
+    async def open_socket(self):
+        socket = await self.client.ws_connect('/offer', headers=self.headers)
+        self.addAsyncCleanup(socket.close)
+        return socket
+
+    async def test_socket_validates_origin_and_offer(self):
+        with self.assertRaises(WSServerHandshakeError) as failure:
+            await self.client.ws_connect('/offer', headers={'Origin': 'http://other'})
+        self.assertEqual(failure.exception.status, 403)
+        for data in ({}, await self.make_offer('audio'),
+                     dict(await self.make_offer(), topic='/other')):
+            socket = await self.open_socket()
+            await socket.send_json(data)
+            self.assertEqual((await socket.receive()).type, WSMsgType.CLOSE)
+        self.node.create_subscription.assert_not_called()
+
+    async def test_closed_or_invalid_socket_does_not_keep_the_last_slot(self):
+        with patch('orchestrator.web_preview.server.MAX_PEERS', 1):
+            unused = await self.open_socket()
+            await unused.close()
+            invalid = await self.open_socket()
+            await invalid.send_str('not JSON')
+            self.assertEqual((await invalid.receive()).type, WSMsgType.CLOSE)
+            replacement = await self.open_socket()
+            await replacement.send_json(await self.make_offer())
+            self.assertEqual((await replacement.receive_json())['type'], 'answer')
+        self.node.create_subscription.assert_not_called()
+
+    async def test_heartbeat_does_not_extend_the_offer_deadline(self):
+        with patch('orchestrator.web_preview.server.OFFER_TIMEOUT', 0.2):
+            socket = await self.open_socket()
+
+            async def keep_alive():
+                while not socket.closed:
+                    await socket.pong()
+                    await asyncio.sleep(0.03)
+
+            task = asyncio.create_task(keep_alive())
+            try:
+                message = await asyncio.wait_for(socket.receive(), 1)
+                self.assertEqual((message.type, message.data), (WSMsgType.CLOSE, 1008))
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.node.create_subscription.assert_not_called()
+
+    async def test_socket_departure_cancels_pending_ice_and_releases_capacity(self):
+        offer = await self.make_offer()
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def resolving(*args):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with patch('orchestrator.web_preview.server.MAX_PEERS', 1):
+            with patch.object(RTCPeerConnection, 'setRemoteDescription', resolving):
+                socket = await self.open_socket()
+                await socket.send_json(offer)
+                await asyncio.wait_for(entered.wait(), 1)
+                busy = await self.client.post('/offer', json=offer, headers=self.headers)
+                self.assertEqual(busy.status, 503)
+                await socket.close()
+                await asyncio.wait_for(cancelled.wait(), 1)
+            replacement = await self.open_socket()
+            await replacement.send_json(offer)
+            self.assertEqual((await replacement.receive_json())['type'], 'answer')
+            with self.assertRaises(WSServerHandshakeError) as failure:
+                await self.open_socket()
+            self.assertEqual(failure.exception.status, 503)
+        self.node.create_subscription.assert_not_called()
+
+    async def test_closed_transport_does_not_hold_onto_the_peer(self):
+        offer = await self.make_offer()
+        peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.addAsyncCleanup(peer.close)
+        with patch('orchestrator.web_preview.server.RTCPeerConnection', return_value=peer):
+            socket = await self.open_socket()
+            await socket.send_json(offer)
+            self.assertEqual((await socket.receive_json())['type'], 'answer')
+            sender, = peer.getSenders()
+            await socket.close()
+        self.assertEqual(peer.connectionState, 'closed')
+        self.assertFalse(sender.transport.listeners('statechange'))
+
+    async def test_closing_signaling_releases_only_its_own_live_track(self):
+        subscribed = asyncio.Event()
+        released = asyncio.Event()
+        self.node.create_subscription.side_effect = lambda *args: subscribed.set()
+        self.node.destroy_subscription.side_effect = lambda *args: released.set()
+
+        async def join():
+            receiver = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+            self.addAsyncCleanup(receiver.close)
+            connected = asyncio.Event()
+
+            @receiver.on('connectionstatechange')
+            def state_changed():
+                if receiver.connectionState == 'connected':
+                    connected.set()
+
+            socket = await self.open_socket()
+            await socket.send_json(await self.make_offer(receiver=receiver))
+            reply = await socket.receive_json()
+            await receiver.setRemoteDescription(RTCSessionDescription(**reply))
+            await asyncio.wait_for(connected.wait(), 3)
+            return socket
+
+        with patch('orchestrator.web_preview.server.MAX_PEERS', 2):
+            first = await join()
+            await asyncio.wait_for(subscribed.wait(), 1)
+            second = await join()
+            await first.close()
+            third = await join()
+            self.node.create_subscription.assert_called_once()
+            await second.close()
+            self.assertFalse(released.is_set())
+            await third.close()
+            await asyncio.wait_for(released.wait(), 1)
+            self.node.destroy_subscription.assert_called_once()
 
     async def test_same_origin_video_only(self):
         post = self.client.post

@@ -116,6 +116,11 @@ newest pending frame is kept. Closing or hiding the last tile for a topic
 releases its subscription and encoder. A stalled tile reconnects automatically
 using the same WebRTC path.
 
+The camera rows in the recording topic monitor show the input rate measured
+by `cyclo_data` on the robot. To check playback in a particular browser,
+compare changes in WebRTC `framesDecoded` with changes in the video element's
+`totalVideoFrames - droppedVideoFrames` over the same time interval.
+
 Rebuild the core image and UI together. For a local Jazzy workspace, install
 the package dependencies with rosdep and install the preview wheels with
 `python3 -m pip install --target=/opt/cyclo/preview -r orchestrator/requirements-preview.txt`
@@ -124,10 +129,19 @@ in a writable environment. Rebuild and source the workspace, then run
 adds the wheel directory only to the preview process.
 
 The browser needs H.264 WebRTC support and direct UDP connectivity to the
-robot. Both nginx and the local React development server forward
-`POST /webrtc/offer` to the loopback signaling listener
-(`CYCLO_WEB_VIDEO_SERVER_PORT`, normally 7085). The browser only contacts the
-UI for signaling. Video flows directly between peers on negotiated UDP ports.
+robot. Each visible tile opens a same-origin WebSocket at `/webrtc/offer`.
+The socket carries a single SDP offer and answer and stays open for the
+lifetime of the tile. Closing it cancels pending negotiation or releases
+the connected peer. The server closes sockets that send no offer within
+five seconds and uses a heartbeat to detect lost connections. Active and
+negotiating peers share a limit of 16 across all viewers.
+
+Both nginx and the local React development server forward the WebSocket
+upgrade to the loopback signaling listener (`CYCLO_WEB_VIDEO_SERVER_PORT`,
+normally 7085). Any additional UI reverse proxy must also forward upgrades
+for this route. The server still accepts POST offers from older UIs. Reload
+those pages after deployment to use the new connection cleanup.
+Video flows directly between peers on negotiated UDP ports.
 There is no external relay. Forwarding the UI port alone cannot carry video
 across a network that blocks these connections.
 

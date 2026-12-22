@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { configureStore } from '@reduxjs/toolkit';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Provider } from 'react-redux';
 import ImageGridCell from './ImageGridCell';
 import ImageGrid from './ImageGrid';
@@ -13,14 +13,21 @@ jest.mock('../features/missionCanvas/lib/btNodeApi', () => ({ requestSupervisorA
 jest.mock('react-hot-toast', () => ({ __esModule: true, default: { success: jest.fn(), error: jest.fn() } }));
 
 const originalPeer = window.RTCPeerConnection;
-const originalFetch = window.fetch;
+const originalSocket = window.WebSocket;
 let peers;
+let sockets;
 let offers;
 let observers;
 let originalResizeObserver;
 beforeEach(() => {
   localStorage.clear();
   peers = [];
+  sockets = [];
+  window.WebSocket = class {
+    constructor(url) { this.url = url; sockets.push(this); }
+    send = jest.fn();
+    close = jest.fn();
+  };
   offers = jest.fn(() => new Promise(() => {}));
   window.RTCPeerConnection = class {
     constructor() { peers.push(this); }
@@ -43,7 +50,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   window.RTCPeerConnection = originalPeer;
-  window.fetch = originalFetch;
+  window.WebSocket = originalSocket;
   jest.useRealTimers();
   global.ResizeObserver = originalResizeObserver;
 });
@@ -237,18 +244,19 @@ test('offscreen and background cameras release streams and retries across repeat
     disconnect = disconnect;
   };
   const { unmount } = mountCell();
+  const setInView = (isIntersecting) => act(() => intersect([{ isIntersecting }]));
   try {
     expect(screen.queryByLabelText(/^\//, { selector: 'video' })).not.toBeInTheDocument();
     for (let i = 0; i < 25; i += 1) {
-      act(() => intersect([{ isIntersecting: true }]));
+      setInView(true);
       const img = screen.getByLabelText(/^\//, { selector: 'video' });
       fireEvent.error(img);
-      act(() => intersect([{ isIntersecting: false }]));
+      setInView(false);
       act(() => jest.advanceTimersByTime(20000));
       expect(screen.queryByLabelText(/^\//, { selector: 'video' })).not.toBeInTheDocument();
       expect(img.onerror).toBeNull();
     }
-    act(() => intersect([{ isIntersecting: true }]));
+    setInView(true);
     expect(screen.getByLabelText(/^\//, { selector: 'video' })).toBeInTheDocument();
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     fireEvent(document, new Event('visibilitychange'));
@@ -284,8 +292,8 @@ test.each([4, 6])('grid width changes rebalance %i real camera cells without rec
     expect(layout.style.gridTemplateColumns).toBe(`repeat(${columns}, minmax(0, 1fr))`);
     screen.getAllByLabelText(/^\//, { selector: 'video' }).forEach((img, idx) => {
       expect(img).toBe(images[idx]);
-      expect(peers).toHaveLength(peerCount);
     });
+    expect(peers).toHaveLength(peerCount);
     expect(store.getState().ros.assignedImageTopics).toBe(assignments);
   }
   expect(getImageTopicList).toHaveBeenCalledTimes(1);
@@ -308,22 +316,70 @@ test.each([
 ])('requests only receive-only WebRTC for %s without modifying the topic', async topic => {
   offers.mockResolvedValue({ type: 'offer', sdp: 'test-offer' });
   const answer = { type: 'answer', sdp: 'test-answer' };
-  window.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => answer });
   const { update } = mountCell({ topic });
-  await act(async () => {});
+  await waitFor(() => expect(sockets).toHaveLength(1));
   const video = screen.getByLabelText(topic, { selector: 'video' });
   const peer = peers.at(-1);
   expect(peer.addTransceiver).toHaveBeenCalledWith('video', { direction: 'recvonly' });
-  expect(peer.setRemoteDescription).toHaveBeenCalledWith(answer);
   expect(video.muted).toBe(true);
-  expect(window.fetch).toHaveBeenCalledTimes(1);
-  const [path, request] = window.fetch.mock.calls[0];
-  expect(path).toBe('/webrtc/offer');
-  expect(JSON.parse(request.body)).toEqual({ topic, type: 'offer', sdp: 'test-offer' });
+  const [socket] = sockets;
+  expect(socket.url).toBe(`ws://${window.location.host}/webrtc/offer`);
+  expect(socket.send).not.toHaveBeenCalled();
+  socket.onopen();
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(socket.send.mock.calls[0][0])).toEqual({ topic, type: 'offer', sdp: 'test-offer' });
+  await socket.onmessage({ data: JSON.stringify(answer) });
+  expect(peer.setRemoteDescription).toHaveBeenCalledWith(answer);
+  expect(socket.close).not.toHaveBeenCalled();
   expect(screen.queryByRole('img')).toBeNull();
   update({ isActive: false });
-  expect(request.signal.aborted).toBe(true);
+  expect(socket.close).toHaveBeenCalledTimes(1);
   expect(peer.close).toHaveBeenCalledTimes(1);
+});
+
+test('hiding a tile before or during negotiation cancels only its own socket', async () => {
+  offers.mockResolvedValue({ type: 'offer', sdp: 'sdp' });
+  const { update } = mountCell();
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  const stale = sockets[0];
+  const first = peers.at(-1);
+  update({ topic: '/other' });
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  expect(stale.close).toHaveBeenCalledTimes(1);
+  stale.onopen();
+  expect(stale.send).not.toHaveBeenCalled();
+  await stale.onmessage({ data: '{}' });
+  expect(first.setRemoteDescription).not.toHaveBeenCalled();
+  const current = sockets[1];
+  current.onopen();
+  act(() => { stale.onclose(); stale.onerror(); });
+  expect(current.close).not.toHaveBeenCalled();
+  update({ isActive: false });
+  expect(current.close).toHaveBeenCalledTimes(1);
+  await current.onmessage({ data: '{}' });
+  expect(peers.at(-1).setRemoteDescription).not.toHaveBeenCalled();
+  act(() => { current.onclose(); jest.advanceTimersByTime(20000); });
+  expect(sockets).toHaveLength(2);
+});
+
+test('a dropped signaling socket reconnects once and releases the old connection', async () => {
+  offers.mockResolvedValue({ type: 'offer', sdp: 'sdp' });
+  const { unmount } = mountCell();
+  await waitFor(() => expect(sockets).toHaveLength(1));
+  const peer = peers.at(-1);
+  const [socket] = sockets;
+  socket.onopen();
+  await socket.onmessage({ data: JSON.stringify({ type: 'answer', sdp: 'answer' }) });
+  fireEvent.loadedData(screen.getByLabelText(/camera\/image/, { selector: 'video' }));
+  act(() => { socket.onerror(); socket.onclose(); });
+  expect(peer.close).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('status')).toHaveTextContent('Reconnecting');
+  await act(async () => jest.advanceTimersByTime(1000));
+  expect(sockets).toHaveLength(2);
+  unmount();
+  expect(sockets[1].close).toHaveBeenCalledTimes(1);
+  jest.runAllTicks();
+  expect(jest.getTimerCount()).toBe(0);
 });
 
 test('a missing first frame retries WebRTC with backoff and no image stream', () => {
