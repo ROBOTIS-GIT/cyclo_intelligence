@@ -4,11 +4,8 @@
 """Serve one shared H.264 encoder per active ROS image topic."""
 
 import asyncio
-from ipaddress import ip_address
-import os
 import threading
 from time import monotonic
-from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
 from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCRtpSender
@@ -178,36 +175,6 @@ def _validate_offer(data):
     return sdp
 
 
-def _check_origin(request, external_origins=None):
-    origins = request.headers.getall('Origin', [])
-    if len(origins) != 1:
-        raise web.HTTPForbidden()
-    origin, = origins
-    if origin in (f'http://{request.host}', f'https://{request.host}'):
-        return
-    # Only the receive-only WebSocket supports standalone browser UIs.
-    if external_origins is None:
-        raise web.HTTPForbidden()
-    try:
-        url = urlsplit(origin)
-        if (url.scheme not in ('http', 'https') or not url.hostname
-                or url.username is not None or url.port == 0
-                or origin != f'{url.scheme}://{url.netloc}'):
-            raise web.HTTPForbidden()
-        if origin in external_origins or url.hostname in ('localhost', '127.0.0.1', '::1'):
-            return
-        # The built-in proxy overwrites X-Real-IP. Never trust a forwarded
-        # address from a direct, non-loopback connection.
-        client = ip_address(request.remote)
-        if client.is_loopback:
-            client = ip_address(request.headers.get('X-Real-IP', request.remote))
-        if client.is_private and ip_address(url.hostname) == client:
-            return
-    except ValueError:
-        pass
-    raise web.HTTPForbidden()
-
-
 async def _serve_socket(socket, reserve):
     # A receive timeout restarts on each pong. An idle browser must still
     # release its slot even when it responds to every heartbeat.
@@ -234,9 +201,6 @@ async def _serve_socket(socket, reserve):
 
 
 def create_app(node):
-    external_origins = {
-        v.strip() for v in os.getenv('CYCLO_WEB_PREVIEW_ORIGINS', '').split(',') if v.strip()
-    }
     peers = {}
     sockets = set()
     cameras = {}
@@ -293,7 +257,6 @@ def create_app(node):
         return answer, close
 
     async def preview(request):
-        _check_origin(request, external_origins)
         if len(sockets) >= MAX_PEERS or len(peers) >= MAX_PEERS:
             raise web.HTTPServiceUnavailable()
         # The socket owns just this tile, including before ICE connects.
@@ -316,7 +279,6 @@ def create_app(node):
 
     async def offer(request):
         # Keep the previous POST contract for clients using an older UI build.
-        _check_origin(request)
         if request.content_type != 'application/json':
             raise web.HTTPUnsupportedMediaType()
         try:
@@ -333,6 +295,17 @@ def create_app(node):
             await close()
             raise
 
+    async def preflight(request):
+        return web.Response(status=204, headers={
+            'Access-Control-Allow-Methods': 'POST',
+            'Access-Control-Allow-Headers': 'Content-Type',
+        })
+
+    async def allow_preview_origin(request, response):
+        # Include errors so remote UIs can distinguish e.g. missing topics from busy peers.
+        if request.path == '/offer' and request.method in ('POST', 'OPTIONS'):
+            response.headers['Access-Control-Allow-Origin'] = '*'
+
     async def shutdown(app):
         await asyncio.gather(*(close() for close in list(peers.values())))
         await asyncio.gather(*(socket.close() for socket in list(sockets) if socket.prepared))
@@ -340,6 +313,8 @@ def create_app(node):
     app = web.Application(client_max_size=MAX_SIGNAL_BYTES)
     app.router.add_get('/offer', preview, allow_head=False)
     app.router.add_post('/offer', offer)
+    app.router.add_options('/offer', preflight)
+    app.on_response_prepare.append(allow_preview_origin)
     app.on_shutdown.append(shutdown)
     return app
 

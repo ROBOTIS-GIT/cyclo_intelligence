@@ -170,18 +170,14 @@ Use the actual robot address and ROS image topic. Call `stop()` when
 removing a tile or switching topics. Use HTTPS and WSS together if your
 page uses HTTPS. The preview process still listens only on loopback.
 
-The WebSocket accepts the Cyclo UI origin, HTTP(S) pages served on
-`localhost`, `127.0.0.1`, or `[::1]`, and pages served on the browser
-PC's own private IP as seen by the robot. These local pages can use any
-port. The built-in reverse proxy overwrites `X-Real-IP` with the address
-of the connecting client. Files opened with `file://` have no accepted
-HTTP origin. For a UI hosted elsewhere, set `CYCLO_WEB_PREVIEW_ORIGINS`
-on the robot to comma-separated exact origins such as
-`https://viewer.example.org,http://lab.local:5173` and restart the preview
-service with the updated environment. Omit paths and trailing slashes.
-Origin checks are a browser safeguard. Restrict network access to trusted
-clients since this endpoint does not authenticate users. Legacy POST
-signaling remains same-origin.
+The camera preview endpoint accepts WebSocket connections from any origin.
+Legacy clients can also send a cross-origin JSON POST without credentials.
+No UI host, IP address or port needs to be registered on the robot.
+
+**Camera privacy:** Any page that can reach the robot and negotiate WebRTC
+can request a camera stream without signing in. Limit network access to
+trusted viewers. The browser must be able to reach the UI port for
+signaling and the robot's WebRTC media ports over UDP.
 
 ## BT node lifecycle
 
